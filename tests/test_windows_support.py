@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from NetInfoView.app_update import WINDOWS_ASSET_SUFFIX, parse_release
+from NetInfoView.app_update import WINDOWS_ARM_ASSET_SUFFIX, WINDOWS_ASSET_SUFFIX, parse_release
 from NetInfoView.ping import arp
 from NetInfoView.ping.icmp_windows import (
     IcmpWindowsPinger,
@@ -66,9 +66,12 @@ def test_parse_release_picks_the_windows_installer():
         "assets": [
             {"name": "NetInfoView-1.4-arm64.zip", "browser_download_url": "https://x/mac.zip"},
             {"name": f"NetInfoView-1.4{WINDOWS_ASSET_SUFFIX}", "browser_download_url": "https://x/win.exe"},
+            {"name": f"NetInfoView-1.4{WINDOWS_ARM_ASSET_SUFFIX}",
+             "browser_download_url": "https://x/win-arm.exe"},
         ],
     }
-    assert parse_release(data, windows=True).asset_url == "https://x/win.exe"
+    assert parse_release(data, machine="AMD64", windows=True).asset_url == "https://x/win.exe"
+    assert parse_release(data, machine="ARM64", windows=True).asset_url == "https://x/win-arm.exe"
     assert parse_release(data, machine="arm64", windows=False).asset_url == "https://x/mac.zip"
 
 

@@ -1,12 +1,22 @@
 ; Inno Setup script for the Windows installer. build_windows.ps1 runs it after
-; PyInstaller has produced dist\NetInfoView\, passing the version:
-;   ISCC.exe /DAppVersion=1.4 packaging\windows\NetInfoView.iss
+; PyInstaller has produced dist\NetInfoView\, passing the version and CPU:
+;   ISCC.exe /DAppVersion=1.4 /DArch=x64 packaging\windows\NetInfoView.iss
+; Arch is x64 or arm64 (an arm64 build installs only on Windows on Arm; the
+; x64 one installs there too, emulated).
 ; Installs per user (no administrator rights), so the app can update itself:
 ; it runs a newer installer with /SILENT, which closes the app, installs over
 ; it, and starts it again (the WizardSilent [Run] entry below).
 
 #ifndef AppVersion
   #define AppVersion "0.0"
+#endif
+#ifndef Arch
+  #define Arch "x64"
+#endif
+#if Arch == "arm64"
+  #define ArchAllowed "arm64"
+#else
+  #define ArchAllowed "x64compatible"
 #endif
 
 [Setup]
@@ -21,10 +31,10 @@ DefaultDirName={localappdata}\Programs\NetInfoView
 DisableProgramGroupPage=yes
 DisableDirPage=yes
 PrivilegesRequired=lowest
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#ArchAllowed}
+ArchitecturesInstallIn64BitMode={#ArchAllowed}
 OutputDir=..\..\dist
-OutputBaseFilename=NetInfoView-{#AppVersion}-windows-x64-setup
+OutputBaseFilename=NetInfoView-{#AppVersion}-windows-{#Arch}-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
