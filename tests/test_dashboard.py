@@ -297,7 +297,7 @@ def test_right_click_menu_keeps_only_host_actions_and_view_toggles(window):
         window.action_ssh.text(), window.action_telnet.text(),
         window.action_open_http.text(), window.action_open_https.text(),
         window.action_rdp.text(),
-        window.action_snmp_test.text(),
+        window.action_snmp_test.text(), window.action_switch_ports.text(),
         window.action_port_scan.text(),
         window.action_remove.text(), window.action_clear_all.text(),
         window.action_dark.text(), window.action_autosize.text(), window.action_about.text(),

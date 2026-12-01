@@ -804,6 +804,10 @@ class Dashboard(QWidget):
         self.nav_port_scan = self._tool_button("Port Scan", "portscan", "navButton",
                                                w.action_port_scan)
         nav.addWidget(self.nav_port_scan)
+        # Switch Panel draws the selected switch's ports from SNMP.
+        self.nav_switch_panel = self._tool_button("Switch Panel", "switch", "navButton",
+                                                  w.action_switch_ports)
+        nav.addWidget(self.nav_switch_panel)
         # Speed Test measures the Internet connection, nPerf-style.
         self.nav_speed_test = self._tool_button("Speed Test", "speed", "navButton",
                                                 w.action_speed_test)
@@ -1305,7 +1309,8 @@ class Dashboard(QWidget):
                              (w.action_route_monitor, "ping"), (w.action_ssh, "terminal"),
                              (w.action_telnet, "telnet"), (w.action_open_http, "globe"),
                              (w.action_open_https, "lock"), (w.action_rdp, "devices"),
-                             (w.action_snmp_test, "server"), (w.action_port_scan, "portscan"),
+                             (w.action_snmp_test, "server"), (w.action_switch_ports, "switch"),
+                             (w.action_port_scan, "portscan"),
                              (w.action_remove, "trash"), (w.action_clear_all, "clearall"),
                              (w.action_dark, "moon"), (w.action_autosize, "autosize"),
                              (w.action_about, "info")):

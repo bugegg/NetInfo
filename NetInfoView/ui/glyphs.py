@@ -54,6 +54,34 @@ _PATHS = {
     "laptop": '<rect x="4" y="4" width="16" height="11" rx="1.5"/><path d="M2 19h20l-1.5-2.5h-17z"/>',
     "wifi": '<path d="M2 8.8a15 15 0 0 1 20 0M5 12.4a10 10 0 0 1 14 0M8.5 15.9a5 5 0 0 1 7 0"/>'
             '<circle cx="12" cy="19.2" r="1.3" fill="{c}"/>',
+    # A network switch: a 1U box with two rows of ports and a status light.
+    "switch": '<rect x="2" y="7" width="20" height="10" rx="1.5"/>'
+              '<g fill="{c}" stroke="none"><rect x="5" y="9.3" width="2.2" height="1.9" rx="0.3"/><rect x="8.2" y="9.3" width="2.2" height="1.9" rx="0.3"/><rect x="11.4" y="9.3" width="2.2" height="1.9" rx="0.3"/><rect x="14.6" y="9.3" width="2.2" height="1.9" rx="0.3"/><rect x="5" y="12.8" width="2.2" height="1.9" rx="0.3"/><rect x="8.2" y="12.8" width="2.2" height="1.9" rx="0.3"/><rect x="11.4" y="12.8" width="2.2" height="1.9" rx="0.3"/><rect x="14.6" y="12.8" width="2.2" height="1.9" rx="0.3"/><circle cx="19" cy="10.2" r="0.9"/></g>',
+    # Storage: a stack of disks.
+    "nas": '<ellipse cx="12" cy="5" rx="8" ry="3"/>'
+           '<path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
+    # A router: a box with two antennas.
+    "router": '<rect x="2" y="13" width="20" height="7" rx="2"/><path d="M7 13 5 5M17 13l2-8"/>'
+              '<path d="M6.5 16.5h.01M10 16.5h.01"/>',
+    # A wireless LAN controller: a rack box under Wi-Fi waves.
+    "wlc": '<rect x="3" y="14" width="18" height="7" rx="1.5"/><path d="M7 17.5h6"/>'
+           '<path d="M6.5 8.5a8 8 0 0 1 11 0M9.3 11.3a4 4 0 0 1 5.4 0"/>',
+    # A UPS: a battery with a bolt.
+    "ups": '<rect x="2" y="7" width="18" height="10" rx="2"/><path d="M22 11v2"/>'
+           '<path d="m11.5 8.5-2.5 4h3.5l-2.5 3.5"/>',
+    # IoT / building systems: a chip.
+    "iot": '<rect x="6" y="6" width="12" height="12" rx="1.5"/><rect x="9.5" y="9.5" width="5" height="5"/>'
+           '<path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
+    # A firewall: a brick wall.
+    "firewall": '<rect x="3" y="4" width="18" height="16" rx="1.5"/>'
+                '<path d="M3 9.3h18M3 14.7h18M9 4v5.3M15 4v5.3M12 9.3v5.4M6 9.3v5.4M18 9.3v5.4'
+                'M9 14.7V20M15 14.7V20"/>',
+    "printer": '<path d="M6 9V3h12v6"/><rect x="2.5" y="9" width="19" height="8" rx="2"/>'
+               '<path d="M6 14h12v7H6z"/>',
+    "accesspoint": '<path d="M5 12.5a10 10 0 0 1 14 0M8 15.5a5.5 5.5 0 0 1 8 0"/>'
+                   '<rect x="3" y="18" width="18" height="3.5" rx="1.5"/><circle cx="12" cy="18" r="0.4"/>',
+    "camera": '<rect x="2" y="7" width="14" height="10" rx="2"/><path d="m16 11 6-3v8l-6-3"/>',
+    "phone": '<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M10 18h4"/>',
     "ethernet": '<rect x="3" y="7" width="18" height="12" rx="2"/><path d="M8 7V4h8v3M7 12v3M10 12v3M14 12v3M17 12v3"/>',
     "rj45": '<rect x="3" y="5" width="18" height="12" rx="1.5"/><path d="M7 17v2h10v-2M7 9v3M10 9v3M14 9v3M17 9v3"/>',
     "cable": '<rect x="2" y="9" width="20" height="6" rx="3"/><path d="M6 12h12"/>',
