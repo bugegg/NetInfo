@@ -427,3 +427,11 @@ def test_picker_has_no_automatic_row_and_marks_the_nearest(qapp):
     assert w.picker.selected() == ookla[0]
     w.picker.close_panel()
     w.close()
+
+
+def test_automatic_progress_before_the_server_list_is_timed(qapp):
+    # A test started on Automatic before the list is timed used to raise
+    # AttributeError (ServerField.nearest) and abort the app.
+    w = SpeedTestWindow(load_servers=False)
+    assert w.server.nearest is None
+    w._show_cards(SpeedResult(meta={"server_url": speedtest.CLOUDFLARE.url, "colo": "BKK"}))

@@ -1082,7 +1082,7 @@ class Dashboard(QWidget):
         table.setMouseTracking(True)
         table.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         table.setItemDelegateForColumn(column_index("hostname"), CopyDelegate(table))
-        for key in ("dns_name", "vendor"):
+        for key in ("dns_name", "vendor", "serial", "model"):
             table.setItemDelegateForColumn(column_index(key), CopyDelegate(table, empty=""))
         for key in ("ip_address", "mac_address"):
             table.setItemDelegateForColumn(column_index(key), CopyDelegate(table, mono=True))
@@ -1557,7 +1557,18 @@ def _chevron_file(color: str) -> str:
     return path.as_posix()
 
 
+def sync_color_scheme(dark: bool) -> None:
+    """Native widgets (text boxes, tables, drop-downs, title bars) follow the
+    app's theme, not the system's: the light theme on a Mac or PC set to dark
+    mode otherwise gets dark text boxes and lists under its dark ink."""
+    scheme = Qt.ColorScheme.Dark if dark else Qt.ColorScheme.Light
+    hints = QGuiApplication.styleHints()
+    if hints.colorScheme() != scheme:
+        hints.setColorScheme(scheme)
+
+
 def apply_theme(window) -> None:
+    sync_color_scheme(window.settings.dark_background)
     c = theme_colors(window.settings.dark_background)
     family = f"font-family: '{fonts.UI_FAMILY}';" if fonts.load() else ""
     # Plain Qt widgets in the tool windows and dialogs (LLDP/CDP, Port Scan,
