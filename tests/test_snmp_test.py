@@ -141,6 +141,19 @@ def test_serial_and_model_from_entity_mib(agent):
     assert "Serial:" in snmp_test.format_result(result)
 
 
+def test_model_falls_back_to_a_one_word_entity_description(agent):
+    # Ruijie: no entPhysicalModelName, the model code is entPhysicalDescr.
+    agent["mib"].update({
+        ENT + (2, 2): (ber.OCTET_STRING, b"RG-NBS3300-16MG4XS-HP"),
+        ENT + (11, 2): (ber.OCTET_STRING, b"G1T0C6J000191"),
+    })
+    assert snmp_test.lookup_serial("127.0.0.1", ["s3cret"], 0.5, agent["port"]) == (
+        "G1T0C6J000191", "RG-NBS3300-16MG4XS-HP")
+    agent["mib"][ENT + (2, 2)] = (ber.OCTET_STRING, b"Cisco Catalyst 2960 chassis")
+    assert snmp_test.lookup_serial("127.0.0.1", ["s3cret"], 0.5, agent["port"]) == (
+        "G1T0C6J000191", "")  # a sentence, not a model
+
+
 def test_serial_from_a_vendor_mib(agent):
     agent["mib"][(1, 3, 6, 1, 4, 1, 14988, 1, 1, 7, 3, 0)] = (ber.OCTET_STRING, b"HD3088ABC12")
     agent["mib"][(1, 3, 6, 1, 4, 1, 14988, 1, 1, 7, 8, 0)] = (ber.OCTET_STRING, b"RB5009UG+S+")

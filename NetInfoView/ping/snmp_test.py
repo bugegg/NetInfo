@@ -37,6 +37,9 @@ SYSTEM_OIDS: tuple[tuple[str, tuple[int, ...]], ...] = (
 #: for the first part with a serial (usually the chassis).
 ENT_SERIAL = (1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 11)
 ENT_MODEL = (1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 13)
+#: entPhysicalDescr: the model when entPhysicalModelName is missing (Ruijie
+#: gives "RG-NBS3300-16MG4XS-HP" here and no model name).
+ENT_DESCR = (1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 2)
 #: entPhysicalClass: chassis(3) is each switch of a stack.
 ENT_CLASS = (1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 5)
 CLASS_CHASSIS = "3"
@@ -189,6 +192,19 @@ def _value(sock: socket.socket, oid: tuple[int, ...], community: str, version: i
     return (found, format_value(tag, raw)) if tag not in _NO_VALUE else None
 
 
+def _entity_model(sock: socket.socket, index: tuple[int, ...], community: str,
+                  version: int) -> str:
+    """entPhysicalModelName of part `index`, else its entPhysicalDescr when
+    that reads as a model code (one word, not a sentence like "Cisco
+    Catalyst 2960 chassis")."""
+    model = _value(sock, ENT_MODEL + index, community, version)
+    if model and model[1]:
+        return model[1]
+    descr = _value(sock, ENT_DESCR + index, community, version)
+    text = descr[1].strip() if descr and descr[1] else ""
+    return text if text and len(text) <= 40 and not any(c.isspace() for c in text) else ""
+
+
 def _serial_model(sock: socket.socket, community: str, version: int) -> tuple[str, str]:
     """(serial, model) from ENTITY-MIB, else SERIAL_OIDS; "" for unknown.
     A stack gives each member's serial (and its models), comma-separated."""
@@ -205,9 +221,9 @@ def _serial_model(sock: socket.socket, community: str, version: int) -> tuple[st
         serial = _value(sock, ENT_SERIAL + index, community, version)
         if serial and serial[1]:
             serials.append(serial[1])
-            model = _value(sock, ENT_MODEL + index, community, version)
-            if model and model[1] and model[1] not in models:
-                models.append(model[1])
+            model = _entity_model(sock, index, community, version)
+            if model and model not in models:
+                models.append(model)
     if serials:
         return ", ".join(serials), ", ".join(models)
     oid = ENT_SERIAL
@@ -217,8 +233,7 @@ def _serial_model(sock: socket.socket, community: str, version: int) -> tuple[st
             break
         oid, serial = step
         if serial:
-            model = _value(sock, ENT_MODEL + oid[len(ENT_SERIAL):], community, version)
-            return serial, model[1] if model else ""
+            return serial, _entity_model(sock, oid[len(ENT_SERIAL):], community, version)
     for serial_oid, model_oid in SERIAL_OIDS:
         found = _value(sock, serial_oid, community, version)
         if found and found[1]:

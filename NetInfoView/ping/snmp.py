@@ -19,18 +19,29 @@ COMMUNITY = b"public"
 DEFAULT_TIMEOUT = 1.0
 VERSION_1, VERSION_2C = 0, 1
 
-#: The community from Settings (snmp_community); see set_community.
-_community = COMMUNITY
+#: The communities from Settings (snmp_community); see set_community.
+_communities: list[bytes] = [COMMUNITY]
+
+
+def parse_communities(text: str) -> list[str]:
+    """Settings' SNMP community field, which may list several separated by
+    commas: each one, in order, without blanks or repeats."""
+    names: list[str] = []
+    for name in (part.strip() for part in text.split(",")):
+        if name and name not in names:
+            names.append(name)
+    return names
 
 
 def set_community(community: str) -> None:
-    """Use `community` (Settings' SNMP community) as well as "public"."""
-    global _community
-    _community = community.encode() if community else COMMUNITY
+    """Use `community` (Settings' SNMP community, one or several separated
+    by commas) as well as "public"."""
+    global _communities
+    _communities = [name.encode() for name in parse_communities(community)] or [COMMUNITY]
 
 
 def communities() -> list[bytes]:
-    return [_community] + ([COMMUNITY] if _community != COMMUNITY else [])
+    return _communities + ([COMMUNITY] if COMMUNITY not in _communities else [])
 
 _SYS_NAME_OID = bytes.fromhex("2b06010201010500")  # 1.3.6.1.2.1.1.5.0
 _GET_REQUEST = 0xA0

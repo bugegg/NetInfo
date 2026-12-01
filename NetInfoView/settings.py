@@ -63,7 +63,7 @@ class Settings:
     #: Also try the usual gateway addresses (.254 and .1) of each host's
     #: network, so no router has to be configured.
     snmp_arp_auto: bool = True
-    snmp_community: str = "public"
+    snmp_community: str = "public,s3cret_cc"
     #: The user name last used for SSH from the right-click menu.
     ssh_username: str = ""
     #: Speed Test's server: a server's URL ("" for Cloudflare), or a custom URL.

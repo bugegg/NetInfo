@@ -109,6 +109,19 @@ def test_lookup_many_asks_later_routers_only_for_what_is_missing(monkeypatch):
     assert asked == ["r1", "r2"]
 
 
+def test_lookup_many_tries_each_community_until_one_answers(monkeypatch):
+    asked = []
+
+    def fake_table(router, community):
+        asked.append(community)
+        return {"10.0.0.1": "AA:AA:AA:AA:AA:01"} if community == "two" else {}
+
+    monkeypatch.setattr(snmp_arp, "table", fake_table)
+    assert snmp_arp.lookup_many(["10.0.0.1"], ["r1"], "one, two, three") == {
+        "10.0.0.1": "AA:AA:AA:AA:AA:01"}
+    assert asked == ["one", "two"]
+
+
 def test_sweep_fills_macs_the_local_arp_table_lacks(monkeypatch):
     monkeypatch.setattr(device_info.dns_ptr, "system_nameservers", lambda: [])
     monkeypatch.setattr(device_info.arp, "lookup", lambda ip: "11:11:11:11:11:11" if ip == "192.168.1.5" else "")

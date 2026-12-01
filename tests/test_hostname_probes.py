@@ -149,7 +149,7 @@ def test_snmp_lookup_finds_a_v2c_only_agent(monkeypatch):
 
 
 def test_snmp_lookup_uses_the_community_from_settings(monkeypatch):
-    monkeypatch.setattr(snmp, "_community", snmp.COMMUNITY)
+    monkeypatch.setattr(snmp, "_communities", [snmp.COMMUNITY])
     snmp.set_community("s3cret")
     server, asked = _fake_agent(monkeypatch, versions={snmp.VERSION_1}, community=b"s3cret")
     try:
@@ -157,6 +157,16 @@ def test_snmp_lookup_uses_the_community_from_settings(monkeypatch):
     finally:
         server.close()
     assert snmp.communities() == [b"s3cret", b"public"]  # public is still asked too
+
+
+def test_snmp_community_setting_can_list_several(monkeypatch):
+    monkeypatch.setattr(snmp, "_communities", [snmp.COMMUNITY])
+    snmp.set_community(" s3cret, , other,s3cret ")
+    assert snmp.communities() == [b"s3cret", b"other", b"public"]
+    snmp.set_community("other, public")
+    assert snmp.communities() == [b"other", b"public"]
+    snmp.set_community("")
+    assert snmp.communities() == [b"public"]
 
 
 # --- TLS certificate ---
