@@ -268,7 +268,7 @@ def test_udp_decoders():
 
 def test_snmp_tries_settings_community_then_public(monkeypatch):
     from NetInfoView.ping import snmp
-    monkeypatch.setattr(snmp, "_community", b"s3cret")
+    monkeypatch.setattr(snmp, "_communities", [b"s3cret"])
     first = port_scanner.udp_payload("10.0.0.1", 161, 0)[0]
     second = port_scanner.udp_payload("10.0.0.1", 161, 1)[0]
     assert b"s3cret" in first and b"public" in second

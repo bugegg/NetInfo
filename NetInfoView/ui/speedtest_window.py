@@ -592,6 +592,9 @@ class ServerField(QPushButton):
         row.addWidget(self.chevron)
         self._choice: ServerSpec | str = CLOUDFLARE
         self._colo = ""
+        #: Set by the window: the nearest server, which Automatic tests
+        #: (None until the server list is timed).
+        self.nearest: ServerSpec | None = None
 
     def sizeHint(self) -> QSize:
         return QSize(280, 36)

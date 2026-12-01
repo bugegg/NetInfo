@@ -485,3 +485,22 @@ def test_search_finds_serial_and_model(window):
     window._proxy.set_search_text('C9200L')
     assert window._proxy.rowCount() == 1
     window._proxy.set_search_text('')
+
+
+def test_serial_and_model_cells_have_copy_buttons(window):
+    from NetInfoView.ui.dashboard import CopyDelegate, column_index
+    for key in ('serial', 'model'):
+        assert isinstance(window._table.itemDelegateForColumn(column_index(key)), CopyDelegate)
+
+
+def test_native_widgets_follow_app_theme_not_system(window):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QGuiApplication
+    from NetInfoView.ui.dashboard import apply_theme
+    hints = QGuiApplication.styleHints()
+    for dark, scheme in ((True, Qt.ColorScheme.Dark), (False, Qt.ColorScheme.Light)):
+        window.settings.dark_background = dark
+        apply_theme(window)
+        if hints.colorScheme() == Qt.ColorScheme.Unknown:
+            pytest.skip("this Qt platform (offscreen in CI) has no color scheme")
+        assert hints.colorScheme() == scheme

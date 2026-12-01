@@ -483,6 +483,7 @@ class NetPathWindow(QWidget):
                                   "double-click a box to open it, a hop in it to fold it again")
         self.group_box.toggled.connect(self.refresh_view)
         zoom.addWidget(self.group_box)
+        zoom.addSpacing(12)
         self.past_box = QCheckBox("Past routes")
         self.past_box.setToolTip("Also draw, thin and gray, the routes other traces took")
         self.past_box.toggled.connect(self.refresh_view)
@@ -491,12 +492,14 @@ class NetPathWindow(QWidget):
         self.legend = _label("Bold = main route (most probes) · box = a provider's hops · "
                              "amber ≥25 ms or ≥5% lost · red ≥100 ms or ≥10% lost · dashed = no reply",
                              "muted")
-        zoom.addWidget(self.legend)
+        # Under the graph, wrapping, so it never runs into the check boxes.
+        self.legend.setWordWrap(True)
         graph_side = QWidget()
         graph_layout = QVBoxLayout(graph_side)
         graph_layout.setContentsMargins(0, 0, 0, 0)
         graph_layout.addLayout(zoom)
         graph_layout.addWidget(self.view, 1)
+        graph_layout.addWidget(self.legend)
 
         self.details = QFrame()
         self.details.setObjectName("netpathDetails")

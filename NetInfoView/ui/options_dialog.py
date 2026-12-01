@@ -105,7 +105,11 @@ class OptionsDialog(QDialog):
             "x.x.x.1 in its network over SNMP, so no router has to be listed."
         )
         self._snmp_community = QLineEdit(settings.snmp_community)
-        self._snmp_community.setToolTip("SNMP v2c read community for the routers above.")
+        self._snmp_community.setPlaceholderText("e.g. public, s3cret")
+        self._snmp_community.setToolTip(
+            "SNMP v2c read community. List several separated by commas;\n"
+            "each is tried in turn, and \"public\" is always tried too."
+        )
 
         self._max_accumulated = QSpinBox()
         self._max_accumulated.setRange(100, 10000000)

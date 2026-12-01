@@ -20,7 +20,7 @@ import re
 import socket
 import time
 
-from . import ber
+from . import ber, snmp
 
 SNMP_PORT = 161
 DEFAULT_TIMEOUT = 2.0
@@ -188,12 +188,19 @@ def table(router: str, community: str) -> dict[str, str]:
 def lookup_many(ips: list[str], routers: list[str], community: str) -> dict[str, str]:
     """{IP: MAC} for each of `ips` that any of `routers` has an entry for;
     the first router listed wins. A router is only walked if some IP is
-    still missing by the time it's reached."""
+    still missing by the time it's reached. `community` may list several
+    separated by commas: each router is asked with them in turn until one
+    hands its table over."""
+    names = snmp.parse_communities(community) or ["public"]
     found: dict[str, str] = {}
     for router in routers:
         missing = [ip for ip in ips if ip not in found]
         if not missing:
             break
-        entries = table(router, community)
+        entries: dict[str, str] = {}
+        for name in names:
+            entries = table(router, name)
+            if entries:
+                break
         found.update((ip, entries[ip]) for ip in missing if ip in entries)
     return found

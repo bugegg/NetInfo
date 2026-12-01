@@ -26,8 +26,9 @@ called NetInfo up to version 1.4, and PingInfoView before that.
 
 ## Installing on Windows
 
-1. Download the latest `NetInfoView-<version>-windows-x64-setup.exe` from the
-   [Releases](../../releases) page and run it. It installs for the current
+1. Download the latest `NetInfoView-<version>-windows-x64-setup.exe` (Intel/AMD)
+   or `NetInfoView-<version>-windows-arm64-setup.exe` (Windows on Arm, e.g.
+   Snapdragon) from the [Releases](../../releases) page and run it. It installs for the current
    user only, so it needs no administrator rights.
 2. The installer isn't code-signed, so Windows SmartScreen may say
    *"Windows protected your PC"*. Click **More info → Run anyway**.
@@ -92,9 +93,9 @@ To update manually instead, quit the app and replace
 ## Releasing a new version
 
 Push a version tag. GitHub Actions runs the tests, builds the app on an Apple
-Silicon runner and a Windows runner, and publishes
-`NetInfoView-<version>-arm64.zip` and `NetInfoView-<version>-windows-x64-setup.exe`
-as a release,
+Silicon runner and Windows x64 and Arm64 runners, and publishes
+`NetInfoView-<version>-arm64.zip`, `NetInfoView-<version>-windows-x64-setup.exe`
+and `NetInfoView-<version>-windows-arm64-setup.exe` as a release,
 which installed copies then offer to update to.
 
 ```bash
@@ -150,4 +151,5 @@ py -3.14 -m venv .venv
 .\build_windows.ps1
 ```
 
-This produces `dist\NetInfoView-<version>-windows-x64-setup.exe`.
+This produces `dist\NetInfoView-<version>-windows-x64-setup.exe`, or
+`-windows-arm64-setup.exe` when the venv's Python is an Arm64 build.

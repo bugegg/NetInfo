@@ -2,7 +2,8 @@
 
 Each release (built by .github/workflows/release.yml) carries a zip of the
 macOS .app per CPU type, named ``NetInfoView-<version>-<arch>.zip``, and a
-Windows installer, ``NetInfoView-<version>-windows-x64-setup.exe``. This module
+Windows installer per CPU type, ``NetInfoView-<version>-windows-<arch>-setup.exe``
+(x64 or arm64). This module
 finds the newest release and downloads the file for this computer. Kept free
 of Qt so it's testable without an event loop; ui/app_update_thread.py runs it
 off the GUI thread.
@@ -68,13 +69,16 @@ def is_newer(remote: str, local: str = __version__) -> bool:
     return parse_version(remote) > parse_version(local)
 
 
-#: The one Windows build: 64-bit Intel/AMD (it also runs on Windows on Arm).
+#: The Windows builds: 64-bit Intel/AMD, and Arm (Snapdragon and the like).
 WINDOWS_ASSET_SUFFIX = "-windows-x64-setup.exe"
+WINDOWS_ARM_ASSET_SUFFIX = "-windows-arm64-setup.exe"
 
 
 def _asset_suffix(machine: str | None = None, windows: bool | None = None) -> str:
     if IS_WINDOWS if windows is None else windows:
-        return WINDOWS_ASSET_SUFFIX
+        # An x64 copy running emulated on Arm says AMD64 and stays x64.
+        arm = (machine or platform.machine()).lower() in ("arm64", "aarch64")
+        return WINDOWS_ARM_ASSET_SUFFIX if arm else WINDOWS_ASSET_SUFFIX
     return f"-{machine or platform.machine()}.zip"
 
 

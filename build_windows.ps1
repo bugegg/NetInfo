@@ -1,6 +1,7 @@
 # Build dist\NetInfoView\ (PyInstaller, Python and PyQt6 bundled) and the
-# installer dist\NetInfoView-<version>-windows-x64-setup.exe. Run on Windows with
-# Python 3.14 and Inno Setup 6 installed:
+# installer dist\NetInfoView-<version>-windows-<arch>-setup.exe, <arch> being
+# x64 or arm64: whichever CPU the venv's Python is built for. Run on Windows
+# with Python 3.14 and Inno Setup 6 installed:
 #
 #   py -3.14 -m venv .venv
 #   .venv\Scripts\pip install -r requirements-lock.txt pillow
@@ -14,13 +15,25 @@ $version = $match.Matches[0].Groups[1].Value
 
 Remove-Item -Recurse -Force build, dist -ErrorAction SilentlyContinue
 
+# The build is for the CPU of the venv's Python (an Arm Python on Windows on
+# Arm builds arm64), not the machine's.
+$machine = (& .venv\Scripts\python -c "import platform; print(platform.machine())").Trim()
+$arch = if ($machine -eq "ARM64") { "arm64" } else { "x64" }
+Write-Host "Building for $arch ($machine)"
+
 # PuTTY's plink: SSH and Telnet from the right-click menu (MIT licence,
 # shipped beside it). Pinned, and checked against the SHA-256 in PuTTY's own
 # https://the.earth.li/~sgtatham/putty/<version>/sha256sums.
 $plinkVersion = "0.85"
-$plinkSha256 = "969f36879d5716aa1a9811f43a6a6510e8f08372dbeb9695b810b9c776f39c75"
+if ($arch -eq "arm64") {
+    $plinkDir = "wa64"
+    $plinkSha256 = "402097c9b1975e856e5b88f3bf505cad988672957c44e8f371801ca1d7779b9c"
+} else {
+    $plinkDir = "w64"
+    $plinkSha256 = "969f36879d5716aa1a9811f43a6a6510e8f08372dbeb9695b810b9c776f39c75"
+}
 New-Item -ItemType Directory -Force build\putty | Out-Null
-Invoke-WebRequest "https://the.earth.li/~sgtatham/putty/$plinkVersion/w64/plink.exe" `
+Invoke-WebRequest "https://the.earth.li/~sgtatham/putty/$plinkVersion/$plinkDir/plink.exe" `
     -OutFile build\putty\plink.exe
 $plinkHash = (Get-FileHash build\putty\plink.exe -Algorithm SHA256).Hash
 if ($plinkHash -ne $plinkSha256) { throw "plink.exe checksum mismatch: $plinkHash" }
@@ -57,6 +70,6 @@ $iscc = @(
     "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
 ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $iscc) { throw "Inno Setup 6 (ISCC.exe) not found" }
-& $iscc "/DAppVersion=$version" packaging\windows\NetInfoView.iss
+& $iscc "/DAppVersion=$version" "/DArch=$arch" packaging\windows\NetInfoView.iss
 if ($LASTEXITCODE) { throw "Inno Setup failed" }
-Write-Host "Built dist\NetInfoView-$version-windows-x64-setup.exe"
+Write-Host "Built dist\NetInfoView-$version-windows-$arch-setup.exe"
