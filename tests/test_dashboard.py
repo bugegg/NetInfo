@@ -501,4 +501,6 @@ def test_native_widgets_follow_app_theme_not_system(window):
     for dark, scheme in ((True, Qt.ColorScheme.Dark), (False, Qt.ColorScheme.Light)):
         window.settings.dark_background = dark
         apply_theme(window)
+        if hints.colorScheme() == Qt.ColorScheme.Unknown:
+            pytest.skip("this Qt platform (offscreen in CI) has no color scheme")
         assert hints.colorScheme() == scheme
