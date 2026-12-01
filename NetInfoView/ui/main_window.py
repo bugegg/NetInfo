@@ -65,6 +65,7 @@ from .port_scan_window import PortScanThread, PortScanWindow
 from .repeat_ping_window import RepeatPingThread, RepeatPingWindow
 from .speedtest_window import SpeedTestThread, SpeedTestWindow
 from .snmp_test_window import SnmpTestWindow
+from .switch_panel_window import SwitchPanelThread, SwitchPanelWindow
 from .dns_check_window import DnsCheckThread, DnsCheckWindow
 from .tracepath_window import TracepathThread, TracepathWindow
 from .ping_graph import PingGraphWindow
@@ -380,6 +381,14 @@ class MainWindow(QMainWindow):
         )
         self.action_snmp_test.triggered.connect(self.test_snmp)
 
+        self.action_switch_ports = QAction("S&witch Panel…", self)
+        self.action_switch_ports.setIconText("Switch Panel")
+        self.action_switch_ports.setToolTip(
+            "Draw the selected switch's front panel from SNMP: each port's state, "
+            "VLAN, devices and neighbor"
+        )
+        self.action_switch_ports.triggered.connect(self.switch_ports)
+
         self.action_port_scan = QAction("&Port Scan…", self)
         self.action_port_scan.setShortcut(QKeySequence("Ctrl+P"))
         self.action_port_scan.setToolTip("Find which TCP ports the selected host has open")
@@ -540,6 +549,7 @@ class MainWindow(QMainWindow):
         self._table.addAction(self.action_rdp)
         self._add_table_separator()
         self._table.addAction(self.action_snmp_test)
+        self._table.addAction(self.action_switch_ports)
         self._table.addAction(self.action_port_scan)
         self._add_table_separator()
 
@@ -974,6 +984,35 @@ class MainWindow(QMainWindow):
         if entry is not None:
             window.start()
         return window
+
+    def switch_ports(self) -> SwitchPanelWindow:
+        """The front panel of the first selected host, read over SNMP with
+        the communities from Settings; MACs behind a port are named from the
+        grid's hosts."""
+        from ..ping import snmp
+        entry = next((e for e in self._selected_entries() if e.ip_address), None)
+        window = SwitchPanelWindow(
+            entry.ip_address if entry else "",
+            [c.decode() for c in snmp.communities()], self,
+            device_lookup=self._device_for_mac,
+            vendor_lookup=lambda mac: self._vendor_db.lookup(mac) or "",
+            settings=self.settings,
+        )
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        if entry is not None:
+            window.start()
+        return window
+
+    def _device_for_mac(self, mac: str) -> str:
+        """"ACC-PC-1 · 10.0.1.40" for the grid host with `mac`, else ""."""
+        mac = mac.upper().replace("-", ":")
+        for e in self._model.entries():
+            if e.mac_address and e.mac_address.upper().replace("-", ":") == mac:
+                name = e.hostname or e.dns_name or (e.host if e.host != e.ip_address else "")
+                return " · ".join(part for part in (name, e.ip_address) if part)
+        return ""
 
     def repeat_ping(self) -> RepeatPingWindow:
         """Repeat Ping (Cisco style) to the first selected host, or waiting
@@ -1450,7 +1489,7 @@ class MainWindow(QMainWindow):
         self._model.dark_background = checked
         self._apply_palette()
         for window in (*self.findChildren(DnsCheckWindow), *self.findChildren(RouteMonitorWindow),
-                       *self.findChildren(PingGraphWindow)):
+                       *self.findChildren(PingGraphWindow), *self.findChildren(SwitchPanelWindow)):
             window.apply_theme()
         if checked:  # open tool windows' drop-downs, as they'd get on opening
             for window in QApplication.topLevelWidgets():
@@ -1765,6 +1804,8 @@ class MainWindow(QMainWindow):
             window.close()
         for window in self.findChildren(LldpCdpWindow):
             window.close()
+        for window in self.findChildren(SwitchPanelWindow):
+            window.close()
         for window in self.findChildren(PortScanWindow):
             window.close()
         for window in self.findChildren(RepeatPingWindow):
@@ -1778,6 +1819,8 @@ class MainWindow(QMainWindow):
         for thread in QCoreApplication.instance().findChildren(NetPathThread):
             thread.wait(3000)
         for thread in QCoreApplication.instance().findChildren(LldpCdpThread):
+            thread.wait(3000)
+        for thread in QCoreApplication.instance().findChildren(SwitchPanelThread):
             thread.wait(3000)
         for thread in QCoreApplication.instance().findChildren(PortScanThread):
             thread.wait(3000)

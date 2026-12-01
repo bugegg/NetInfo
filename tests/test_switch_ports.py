@@ -1,0 +1,786 @@
+"""Switch Panel: a switch's front panel over SNMP (ping/switch_ports.py) and
+its window (ui/switch_panel_window.py)."""
+
+import socket
+import threading
+
+import pytest
+from PyQt6.QtWidgets import QLabel
+
+from NetInfoView.ping import ber, switch_ports as sp
+from NetInfoView.ping.snmp_arp import decode_oid, encode_oid
+from test_main_window import window, qapp, _entries_with_statuses  # noqa: F401
+
+OCTET, INT = ber.OCTET_STRING, ber.INTEGER
+GAUGE, TICKS, COUNTER = 0x42, 0x43, 0x41
+MAC_PC = bytes.fromhex("3c52820a102b")
+MAC_PHONE = bytes.fromhex("001122334455")
+
+
+def _i(value: int, tag: int = INT) -> tuple[int, bytes]:
+    raw = value.to_bytes(max(1, (value.bit_length() + 8) // 8), "big", signed=tag == INT)
+    return tag, raw
+
+
+def _s(text: str) -> tuple[int, bytes]:
+    return OCTET, text.encode()
+
+
+def switch_mib(cisco: bool = False) -> dict:
+    """A 12-port switch, Gi1/0/1-12 plus uplinks Te1/1/1-2, and a Vlan1
+    and a management port that aren't on the panel."""
+    object_id = (1, 3, 6, 1, 4, 1, 9, 1, 2694) if cisco else (1, 3, 6, 1, 4, 1, 4881, 1)
+    mib = {
+        sp.SYS_DESCR: _s("Cisco IOS Software" if cisco else "Ruijie"),
+        sp.SYS_OBJECT_ID: (ber.OID, encode_oid(object_id)),
+        sp.SYS_UPTIME: _i(100 * 7200, TICKS),
+        sp.SYS_NAME: _s("HQ-3F-SW02"),
+        (1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 5, 1): _i(3),
+        (1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 11, 1): _s("FOC1234X0AB"),
+        (1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 13, 1): _s("C9200-48P"),
+    }
+    interfaces = {i: (f"GigabitEthernet1/0/{i}", f"Gi1/0/{i}", 6) for i in range(1, 13)}
+    interfaces[49] = ("TenGigabitEthernet1/1/1", "Te1/1/1", 6)
+    interfaces[50] = ("TenGigabitEthernet1/1/2", "Te1/1/2", 6)
+    interfaces[100] = ("Vlan1", "Vl1", 53)
+    interfaces[101] = ("GigabitEthernet0/0", "Gi0/0", 6)
+    for index, (descr, name, kind) in interfaces.items():
+        mib[sp.IF_DESCR + (index,)] = _s(descr)
+        mib[sp.IF_NAME + (index,)] = _s(name)
+        mib[sp.IF_TYPE + (index,)] = _i(kind)
+        mib[sp.IF_ADMIN + (index,)] = _i(2 if index == 7 else 1)
+        mib[sp.IF_OPER + (index,)] = _i(1 if index in (2, 3, 29, 49) else 2)
+        mib[sp.IF_HIGH_SPEED + (index,)] = _i(10000 if index >= 49 else 1000, GAUGE)
+        mib[sp.IF_LAST_CHANGE + (index,)] = _i(100 * 3600, TICKS)
+        mib[sp.IF_ALIAS + (index,)] = _s("ACC desk" if index == 2 else "")
+        mib[sp.BASE_PORT_IF_INDEX + (index,)] = _i(index)
+        mib[sp.DUPLEX + (index,)] = _i(3)
+    mib[sp.IF_IN_ERRORS + (3,)] = _i(5, COUNTER)
+    if cisco:
+        mib[sp.CISCO_VM_VLAN + (2,)] = _i(30)
+        mib[sp.CISCO_TRUNKING + (49,)] = _i(1)
+        mib[sp.CISCO_VTP_VLAN_STATE + (1, 30)] = _i(1)
+        mib[sp.CDP_DEVICE_ID + (49, 1)] = _s("core-sw1")
+        mib[sp.CDP_DEVICE_PORT + (49, 1)] = _s("Te1/0/48")
+        mib[sp.CDP_ADDRESS + (49, 1)] = (OCTET, bytes([10, 0, 0, 1]))
+    else:
+        mib[sp.DOT1Q_PVID + (2,)] = _i(30)
+        mib[sp.DOT1Q_FDB_PORT + (30, *MAC_PC)] = _i(2)
+        mib[sp.DOT1Q_FDB_PORT + (30, *MAC_PHONE)] = _i(3)
+        mib[sp.LLDP_LOC_PORT_DESC + (49,)] = _s("Te1/1/1")
+        mib[sp.LLDP_REM_SYS_NAME + (0, 49, 1)] = _s("core-sw1")
+        mib[sp.LLDP_REM_PORT_DESC + (0, 49, 1)] = _s("Te1/0/48")
+        mib[sp.LLDP_REM_MAN_ADDR + (0, 49, 1, 1, 4, 10, 0, 0, 1)] = _i(2)
+        mib[sp.LLDP_REM_MAN_ADDR + (0, 49, 1, 2, 16) + (0,) * 16] = _i(2)  # IPv6: skipped
+    return mib
+
+
+@pytest.fixture
+def agent():
+    """A fake SNMP agent answering GET, GETNEXT and GETBULK from `mib`, to
+    community "s3cret" (and "s3cret@<vlan>" from `contexts`)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    state = {"mib": switch_mib(), "contexts": {}}
+
+    def serve():
+        while True:
+            try:
+                message, peer = sock.recvfrom(65535)
+            except OSError:
+                return
+            _, start, end = ber.read(message)
+            (_, v_start, v_end), (_, c_start, c_end), (pdu_tag, p_start, p_end) = list(
+                ber.children(message, start, end))
+            community = message[c_start:c_end].decode()
+            mib = state["mib"] if community == "s3cret" else state["contexts"].get(community)
+            if mib is None:
+                continue
+            ordered = sorted(mib)
+            (_, id_start, id_end), _, (_, r_start, r_end), (_, b_start, b_end) = list(
+                ber.children(message, p_start, p_end))
+            repetitions = ber.decode_int(message, r_start, r_end)
+            binds = b""
+            for _, bind_start, bind_end in ber.children(message, b_start, b_end):
+                (_, o_start, o_end), _ = ber.children(message, bind_start, bind_end)
+                oid = decode_oid(message[o_start:o_end])
+                if pdu_tag == 0xA0:
+                    rows = [(oid, mib.get(oid, (0x81, b"")))]
+                else:
+                    after = [o for o in ordered if o > oid]
+                    count = repetitions if pdu_tag == 0xA5 else 1
+                    rows = [(o, mib[o]) for o in after[:count]] or [(oid, (0x82, b""))]
+                for found, (tag, value) in rows:
+                    binds += ber.encode(ber.SEQUENCE, ber.encode(ber.OID, encode_oid(found))
+                                        + ber.encode(tag, value))
+            pdu = ber.encode(0xA2, ber.encode_int(ber.decode_int(message, id_start, id_end))
+                             + ber.encode_int(0) + ber.encode_int(0) + ber.encode(ber.SEQUENCE, binds))
+            sock.sendto(ber.encode(ber.SEQUENCE, message[v_start - 2:v_end]
+                                   + ber.encode(OCTET, community.encode()) + pdu), peer)
+
+    threading.Thread(target=serve, daemon=True).start()
+    state["port"] = sock.getsockname()[1]
+    yield state
+    sock.close()
+
+
+def _fetch(agent, communities=("wrong", "s3cret")):
+    return sp.fetch("127.0.0.1", list(communities), timeout=0.3, port=agent["port"])
+
+
+def test_reads_the_front_panel(agent):
+    info = _fetch(agent)
+    assert not info.error and info.community == "s3cret" and info.version == sp.VERSION_2C
+    assert (info.name, info.model, info.serial) == ("HQ-3F-SW02", "C9200-48P", "FOC1234X0AB")
+    names = [p.name for p in info.ports]
+    assert names[:12] == [f"Gi1/0/{i}" for i in range(1, 13)]
+    assert names[12:] == ["Te1/1/1", "Te1/1/2"]  # Vlan1 and Gi0/0 aren't on the panel
+    ports = {p.number if not p.uplink_group else 100 + p.number: p for p in info.ports}
+    assert [p.uplink_group for p in info.ports] == [False] * 12 + [True, True]
+    assert ports[2].state == sp.CONNECTED and ports[2].vlan == 30 and ports[2].alias == "ACC desk"
+    assert ports[2].macs == ["3C:52:82:0A:10:2B"]
+    assert ports[2].speed_mbps == 1000 and ports[2].duplex == "full"
+    assert ports[2].changed_ago == 3600
+    assert ports[3].in_errors == 5
+    assert ports[1].state == sp.NOT_CONNECTED and ports[1].speed_mbps == 0
+    assert ports[7].state == sp.DISABLED
+    assert ports[101].neighbor == "core-sw1 (Te1/0/48)" and ports[101].state == sp.UPLINK
+    assert ports[101].neighbor_ip == "10.0.0.1" and ports[2].neighbor_ip == ""
+
+
+def test_mac_table_lists_every_mac_with_its_vlan(agent):
+    agent["mib"][sp.DOT1Q_FDB_PORT + (1, 0, 0, 0, 0, 0, 9)] = _i(100)  # learned on Vlan1 (CPU)
+    info = _fetch(agent)
+    assert [(r.port, r.vlan, r.mac) for r in info.mac_table] == [
+        ("Gi1/0/2", 30, "3C:52:82:0A:10:2B"),
+        ("Gi1/0/3", 30, "00:11:22:33:44:55"),
+        ("Vl1", 1, "00:00:00:00:00:09"),  # not a panel port: named from ifName
+    ]
+
+
+def test_falls_back_to_v1_getnext(agent, monkeypatch):
+    monkeypatch.setattr(sp.Session, "walk", _v1_only(sp.Session.walk))
+    info = _fetch(agent)
+    assert len(info.ports) == 14
+
+
+def _v1_only(walk):
+    def wrapped(self, base, community=None):
+        self.version = sp.VERSION_1
+        return walk(self, base, community)
+    return wrapped
+
+
+def test_cisco_vlan_trunk_cdp_and_per_vlan_mac_table(agent):
+    agent["mib"] = switch_mib(cisco=True)
+    agent["contexts"]["s3cret@30"] = {
+        sp.BASE_PORT_IF_INDEX + (5,): _i(2),
+        sp.DOT1D_FDB_PORT + tuple(MAC_PC): _i(5),
+    }
+    agent["mib"][sp.DOT1D_FDB_PORT + tuple(MAC_PHONE)] = _i(3)  # VLAN 1's own table
+    info = _fetch(agent)
+    ports = {p.name: p for p in info.ports}
+    assert ports["Gi1/0/2"].vlan == 30 and ports["Gi1/0/2"].macs == ["3C:52:82:0A:10:2B"]
+    assert [(r.port, r.vlan, r.mac) for r in info.mac_table] == [
+        ("Gi1/0/2", 30, "3C:52:82:0A:10:2B"), ("Gi1/0/3", 1, "00:11:22:33:44:55")]
+    assert ports["Te1/1/1"].trunk and ports["Te1/1/1"].neighbor == "core-sw1 (Te1/0/48)"
+    assert ports["Te1/1/1"].neighbor_ip == "10.0.0.1"  # from CDP
+
+
+def test_no_answer_says_why(agent):
+    info = _fetch(agent, ["wrong"])
+    assert info.error.startswith("No SNMP answer") and not info.ports
+
+
+@pytest.mark.parametrize("name, parts", [
+    ("Gi1/0/29", ("gi", [1, 0, 29])),
+    ("GigabitEthernet 0/1", ("gigabitethernet", [0, 1])),
+    ("ge-0/0/3", ("ge-", [0, 0, 3])),
+    ("5", ("", [5])),
+    ("Vlan", None),
+])
+def test_split_name(name, parts):
+    assert sp.split_name(name) == parts
+
+
+def test_stack_members_and_hp_style_numbers():
+    ports = [sp.PortInfo(if_index=i, name=n) for i, n in enumerate(
+        ["Gi1/0/1", "Gi1/0/2", "Gi2/0/1", "Gi2/0/2", "Te2/1/1"], 1)]
+    sp._place(ports)
+    assert [(p.member, p.number, p.uplink_group) for p in ports] == [
+        ("1", 1, False), ("1", 2, False), ("2", 1, False), ("2", 2, False), ("2", 1, True)]
+    hp = [sp.PortInfo(if_index=i, name=str(i)) for i in range(1, 5)]
+    sp._place(hp)
+    assert {p.member for p in hp} == {""} and not any(p.uplink_group for p in hp)
+
+
+def test_format_helpers():
+    assert sp.format_speed(1000) == "1 Gbps" and sp.format_speed(100) == "100 Mbps"
+    assert sp.format_speed(2500) == "2.5 Gbps" and sp.format_speed(0) == ""
+    assert sp.format_ago(90) == "1 min ago" and sp.format_ago(3 * 3600 + 120) == "3 h 2 min ago"
+    assert sp.format_ago(None) == ""
+
+
+def test_window_draws_the_panel_and_shows_a_clicked_port(qapp, agent):
+    from NetInfoView.ui.switch_panel_window import SwitchPanelWindow
+    w = SwitchPanelWindow("127.0.0.1", device_lookup=lambda mac: "ACC-PC-1 · 10.0.1.40"
+                          if mac == "3C:52:82:0A:10:2B" else "")
+    w.show_info(_fetch(agent))
+    assert w.title.text() == "HQ-3F-SW02 · C9200-48P"
+    assert w.subtitle.text() == "127.0.0.1 · Front panel · Serial FOC1234X0AB"
+    counts = {state: card.count.text() for state, card in w.stats.items()}
+    assert counts == {sp.CONNECTED: "2", sp.UPLINK: "1", sp.ERROR: "0", sp.NOT_CONNECTED: "10",
+                      sp.DISABLED: "1"}  # Gi1/0/3's old errors don't make it red
+    port = next(p for p in w.info.ports if p.name == "Gi1/0/2")
+    rect = next(r for r, p in w.panel._rects if p is port)
+    from PyQt6.QtCore import QPointF, Qt
+    from PyQt6.QtTest import QTest
+    QTest.mouseClick(w.panel, Qt.MouseButton.LeftButton, pos=rect.center().toPoint())
+    assert w.panel.current is port
+    rows = w.detail_rows()
+    assert rows["Device"] == "ACC-PC-1 · 10.0.1.40"
+    assert rows["VLAN"] == "30" and rows["Port description"] == "ACC desk"
+    assert rows["Link"] == "up · 1 Gbps full duplex"
+    assert w.port_title.text() == "Port detail — Gi1/0/2"
+    assert w.port_pill.text() == "Connected"
+    assert w.panel.kinds == {49: "switch"}  # core-sw1 behind Te1/1/1
+    assert "ACC-PC-1" in w._tooltip(port)
+    assert w.panel.port_at(QPointF(-5, -5)) is None
+    # A refresh keeps the port selected.
+    w.show_info(_fetch(agent))
+    assert w.panel.current is not None and w.panel.current.name == "Gi1/0/2"
+    w.close()
+
+
+def test_window_mac_table_search_and_click(qapp, agent):
+    from NetInfoView.ui.switch_panel_window import SwitchPanelWindow
+    w = SwitchPanelWindow("127.0.0.1", device_lookup=lambda mac: "ACC-PC-1 · 10.0.1.40"
+                          if mac == "3C:52:82:0A:10:2B" else "",
+                          vendor_lookup=lambda mac: "Cisco" if mac.startswith("00:11") else "")
+    w.show_info(_fetch(agent))
+    assert w.mac_model.rowCount() == 2 and w.mac_count.text() == "2"
+    for query, rows in (("3c52.820a", 1), ("3C-52-82-0A-10-2B", 1), ("acc-pc", 1),
+                        ("cisco", 1), ("gi1/0/3", 1), ("acc desk", 1), ("30", 2), ("zzz", 0)):
+        w.mac_search.setText(query)
+        assert w.mac_proxy.rowCount() == rows, query
+    assert w.mac_count.text() == "0 / 2"
+    w.mac_search.setText("acc-pc")
+    w._mac_clicked(w.mac_proxy.index(0, 0))
+    assert w.panel.current.name == "Gi1/0/2"
+    # Refresh keeps the search.
+    w.show_info(_fetch(agent))
+    assert w.mac_proxy.rowCount() == 1
+    w.close()
+
+
+def test_window_reports_no_answer(qapp, agent):
+    from NetInfoView.ui.switch_panel_window import SwitchPanelWindow
+    w = SwitchPanelWindow("127.0.0.1")
+    w.show_info(_fetch(agent, ["wrong"]))
+    assert "No SNMP answer" in w.status.text()
+    w.close()
+
+
+def test_menu_opens_switch_ports_for_the_selected_host(window, monkeypatch):
+    from NetInfoView.ui import switch_panel_window
+    started = []
+    monkeypatch.setattr(switch_panel_window.SwitchPanelWindow, "start",
+                        lambda self: started.append(self.host.text()))
+    entries = _entries_with_statuses(window, "10.0.1.12")
+    entries[0].ip_address = "10.0.1.12"
+    entries[0].mac_address = "3c-52-82-0a-10-2b"
+    entries[0].hostname = "ACC-PC-1"
+    window._table.selectRow(0)
+    window.action_switch_ports.trigger()
+    opened = window.findChildren(switch_panel_window.SwitchPanelWindow)[-1]
+    assert started == ["10.0.1.12"] and opened.host.text() == "10.0.1.12"
+    assert window.action_switch_ports in window._table.actions()
+    assert window._device_for_mac("3C:52:82:0A:10:2B") == "ACC-PC-1 · 10.0.1.12"
+    assert window._device_for_mac("00:00:00:00:00:01") == ""
+    opened.close()
+
+
+@pytest.mark.parametrize("model, count", [
+    ("WS-C2960S-24PS-L", 24), ("C9200-48P", 48), ("RG-NBS3300-16MG4XS-HP", 16),
+    ("C9200L-24T-4X", 24), ("Ruijie", None), ("", None),
+])
+def test_model_port_count(model, count):
+    assert sp.model_port_count(model) == count
+
+
+def test_sfp_ports_named_like_copper_ones_are_uplinks():
+    ports = [sp.PortInfo(if_index=i, name=f"Gi1/0/{i}") for i in range(1, 29)]
+    sp._place(ports)
+    sp.split_uplinks_by_model(ports, "WS-C2960S-24PS-L")
+    assert [p.number for p in ports if p.uplink_group] == [25, 26, 27, 28]
+
+
+def test_panel_puts_odd_ports_on_top_like_the_hardware(qapp):
+    from NetInfoView.ui.switch_panel_window import PanelView
+    ports = [sp.PortInfo(if_index=i, name=f"Gi1/0/{i}") for i in range(1, 29)]
+    sp._place(ports)
+    sp.split_uplinks_by_model(ports, "WS-C2960S-24PS-L")
+    view = PanelView()
+    view.set_ports(sp.SwitchInfo(ip="x", ports=ports))
+    rect = {p.number + (100 if p.uplink_group else 0): r for r, p in view._rects}
+    assert rect[1].y() == rect[3].y() < rect[2].y() == rect[4].y()
+    assert rect[1].x() == rect[2].x() < rect[3].x()
+    assert rect[24].x() < rect[125].x() and rect[125].y() < rect[126].y()
+
+
+def test_switch_without_base_port_table_numbers_bridge_ports_as_ifindex(agent):
+    # Ruijie: no dot1dBasePortIfIndex; its bridge ports are its ifIndexes.
+    agent["mib"] = {oid: cell for oid, cell in switch_mib().items()
+                    if oid[:len(sp.BASE_PORT_IF_INDEX)] != sp.BASE_PORT_IF_INDEX}
+    ports = {p.name: p for p in _fetch(agent).ports}
+    assert ports["Gi1/0/2"].macs == ["3C:52:82:0A:10:2B"] and ports["Gi1/0/2"].vlan == 30
+
+
+def test_a_slow_table_is_read_in_smaller_bulks(agent, monkeypatch):
+    sent = []
+    real = sp.build_get_bulk
+
+    def build(request_id, oid, community, repetitions):
+        sent.append(repetitions)
+        if repetitions > 2:  # too big: the agent never answers in time
+            return real(request_id, oid, b"nobody", repetitions)
+        return real(request_id, oid, community, repetitions)
+    monkeypatch.setattr(sp, "build_get_bulk", build)
+    opened = sp.open_session("127.0.0.1", ["s3cret"], 0.3, agent["port"])
+    sock, session = opened
+    with sock:
+        rows = session.walk(sp.IF_NAME)
+    assert len(rows) == 16 and sent[:3] == [40, 10, 2]
+
+
+def test_window_runs_with_the_communities_typed(qapp, monkeypatch):
+    from NetInfoView.ui import switch_panel_window
+    asked = []
+
+    class Thread:
+        def __init__(self, ip, communities):
+            asked.append((ip, communities))
+            self.done = self
+
+        def connect(self, slot):
+            pass
+
+        def start(self):
+            pass
+    monkeypatch.setattr(switch_panel_window, "SwitchPanelThread", Thread)
+    monkeypatch.setattr(switch_panel_window, "track", lambda thread: thread)
+    w = switch_panel_window.SwitchPanelWindow("10.0.0.1", ["s3cret", "public"])
+    assert w.community.text() == "s3cret, public" and w.button.text() == "Run scan"
+    w.community.setText(" other ,s3cret_cc ")
+    w.button.click()
+    assert asked == [("10.0.0.1", ["other", "s3cret_cc"])]
+    w._thread = None
+    w.community.setText(" , ")
+    w.start()
+    assert "community" in w.status.text() and len(asked) == 1
+    w._thread = None
+    w.close()
+
+
+def test_sidebar_opens_switch_panel(window, monkeypatch):
+    from NetInfoView.ui import switch_panel_window
+    monkeypatch.setattr(switch_panel_window.SwitchPanelWindow, "start", lambda self: None)
+    button = window._dashboard.nav_switch_panel
+    assert button.text() == "Switch Panel"
+    button.click()
+    opened = window.findChildren(switch_panel_window.SwitchPanelWindow)[-1]
+    assert opened.windowTitle().startswith("Switch Panel")
+    opened.close()
+
+
+@pytest.mark.parametrize("alias, neighbor, vendor, state, kind", [
+    ("Printer_Sale", "", "", sp.CONNECTED, "printer"),
+    ("", "", "Brother Industries", sp.CONNECTED, "printer"),
+    ("", "AP1-101 (eth1)", "", sp.UPLINK, "ap"),
+    ("NVR-VIGI", "", "", sp.CONNECTED, "camera"),
+    ("", "", "Yealink", sp.CONNECTED, "phone"),
+    ("", "core-sw1 (Te1/0/48)", "", sp.UPLINK, "switch"),
+    ("DOA-B1F3L-SW01", "", "Cisco Systems, Inc", sp.UPLINK, "switch"),
+    ("ToLAW-FL2", "DOA-LAW-SW01 (Te1/1/1)", "", sp.UPLINK, "switch"),
+    ("", "SW-164-CORE (Gi1/1/1)", "", sp.UPLINK, "switch"),
+    ("DOA-DISTRIBUTE", "", "", sp.UPLINK, "switch"),
+    ("Wireless-WLC-P1", "", "", sp.UPLINK, "wlc"),
+    ("", "", "", sp.UPLINK, "uplink"),  # a trunk with nothing to tell
+    ("FW-HQ-01", "", "", sp.CONNECTED, "firewall"),
+    ("To-FortiGate", "", "", sp.UPLINK, "firewall"),
+    ("", "ASA5516 (Gi1/1)", "", sp.UPLINK, "firewall"),
+    ("Internet", "", "Fortinet, Inc.", sp.CONNECTED, "firewall"),
+    ("", "", "Palo Alto Networks", sp.UPLINK, "firewall"),
+    ("Software-Dev", "", "", sp.CONNECTED, ""),  # "sw" inside a word isn't a switch
+    ("", "DOA-Firewall-HQ.192.168.103.102 (port36)", "", sp.UPLINK, "firewall"),
+    ("Backup69", "Broadcom P225p Adapter fw_version:AFW_230.0.157.0 (NIC 1/10/25Gb)", "",
+     sp.UPLINK, "server"),  # a server's NIC; its firmware version isn't a firewall
+    ("ESXi-03", "", "", sp.UPLINK, "server"),
+    ("To4500", "DOA-SERVER-SW4510 (TenGigabitEthernet1/1)", "", sp.UPLINK, "switch"),
+    ("H3C-SERVER-SW", "H3C-Frontend (Ten-GigabitEthernet1/0/49)", "", sp.UPLINK, "switch"),
+    ("", "", "VMware, Inc.", sp.CONNECTED, "server"),
+    ("NAS-Finance", "", "", sp.CONNECTED, "nas"),
+    ("", "", "Synology Incorporated", sp.CONNECTED, "nas"),
+    ("To-ISP-TRUE", "", "", sp.CONNECTED, "router"),
+    ("", "", "Routerboard.com", sp.CONNECTED, "router"),
+    ("UPS-Rack1", "", "", sp.CONNECTED, "ups"),
+    ("", "", "American Power Conversion Corp", sp.CONNECTED, "ups"),
+    ("BMS-Chiller", "", "", sp.CONNECTED, "iot"),
+    ("Access-Control-Door1", "", "", sp.CONNECTED, "iot"),
+    ("Signage-Lobby", "", "", sp.CONNECTED, "display"),
+    ("", "", "ZKTeco Co.", sp.CONNECTED, "timeclock"),
+    ("Finger-Scan-HR", "", "", sp.CONNECTED, "timeclock"),
+    ("Laptop desk", "", "Apple", sp.CONNECTED, "pc"),
+    ("", "", "Dell Inc.", sp.CONNECTED, "pc"),
+    ("", "", "Raspberry Pi", sp.CONNECTED, ""),  # nothing tells
+    ("Printer", "", "", sp.NOT_CONNECTED, ""),  # nothing plugged in now
+])
+def test_device_kind(alias, neighbor, vendor, state, kind):
+    from NetInfoView.ui.switch_panel_window import device_kind
+    port = sp.PortInfo(if_index=1, name="Gi1/0/1", alias=alias, neighbor=neighbor,
+                       oper_up=state != sp.NOT_CONNECTED, macs=["00:11:22:33:44:55"],
+                       trunk=state == sp.UPLINK)
+    assert device_kind(port, lambda mac: vendor) == kind
+
+
+def test_community_is_hidden_until_revealed(qapp):
+    from PyQt6.QtWidgets import QLineEdit
+    from NetInfoView.ui.switch_panel_window import SwitchPanelWindow
+    w = SwitchPanelWindow("10.0.0.1", ["s3cret"])
+    assert w.community.echoMode() == QLineEdit.EchoMode.Password
+    w.reveal.trigger()
+    assert w.community.echoMode() == QLineEdit.EchoMode.Normal
+    w.apply_theme()  # a theme switch keeps it shown
+    assert w.community.echoMode() == QLineEdit.EchoMode.Normal
+    w.close()
+
+
+@pytest.mark.parametrize("name", ["Bluetooth0/4", "Bl0/4", "AppGigabitEthernet1/0/1", "Ap1/0/1"])
+def test_management_interfaces_are_not_on_the_panel(name):
+    assert sp.NOT_FRONT_PANEL.match(name)
+
+
+def test_panel_shrinks_a_48_port_switch_to_fit(qapp):
+    from NetInfoView.ui.switch_panel_window import PanelView
+    ports = [sp.PortInfo(if_index=i, name=f"Gi1/0/{i}") for i in range(1, 49)]
+    ports += [sp.PortInfo(if_index=100 + i, name=f"Te1/1/{i}") for i in range(1, 5)]
+    sp._place(ports)
+    view = PanelView()
+    view.set_ports(sp.SwitchInfo(ip="x", ports=ports))
+    natural = view.sizeHint().width()
+    view.set_available_width(1100)
+    assert natural > 1100 >= view.sizeHint().width()
+    assert view.box_w < view.BOX_W
+    view.set_available_width(3000)  # room again: full size
+    assert view.sizeHint().width() == natural
+
+
+def test_last_change_is_unknown_once_uptime_has_wrapped():
+    ticks = lambda n: _i(n, TICKS)  # noqa: E731
+    assert sp._changed_ago(ticks(100 * 3600), 100 * 7200) == 3600
+    assert sp._changed_ago(ticks(0), 100 * 60) == 60  # changed at boot
+    assert sp._changed_ago(ticks(100 * 9000), 100 * 60) is None  # sysUpTime wrapped
+    assert sp._changed_ago(None, 100) is None and sp._changed_ago(ticks(5), 0) is None
+
+
+def test_port_detail_fills_a_grid_between_panel_and_mac_table(qapp, agent):
+    from NetInfoView.ui.switch_panel_window import DETAIL_COLUMNS, SwitchPanelWindow
+    w = SwitchPanelWindow("127.0.0.1")
+    w.show_info(_fetch(agent))
+    w.panel.select(next(p for p in w.info.ports if p.name == "Gi1/0/2"))
+    positions = [w.details.getItemPosition(i)[:2] for i in range(w.details.count())]
+    assert positions[:DETAIL_COLUMNS + 1] == [(0, c) for c in range(DETAIL_COLUMNS)] + [(1, 0)]
+    assert list(w.detail_rows())[:3] == ["Port", "VLAN", "Port description"]
+    w.close()
+
+
+def test_port_channel_members_from_the_if_stack_table(agent):
+    agent["mib"][sp.IF_DESCR + (200,)] = _s("Port-channel1")
+    agent["mib"][sp.IF_NAME + (200,)] = _s("Po1")
+    agent["mib"][sp.IF_TYPE + (200,)] = _i(161)
+    for member in (11, 12):
+        agent["mib"][sp.IF_STACK_STATUS + (200, member)] = _i(1)
+    agent["mib"][sp.IF_STACK_STATUS + (0, 5)] = _i(1)  # not under anything
+    ports = {p.name: p for p in _fetch(agent).ports}
+    assert ports["Gi1/0/11"].lag == ports["Gi1/0/12"].lag == "Po1"
+    assert ports["Gi1/0/5"].lag == "" and "Po1" not in ports  # the LAG isn't drawn
+
+
+def test_lag_member_gets_the_link_icon_when_nothing_else_tells():
+    from NetInfoView.ui.switch_panel_window import device_kind
+    port = sp.PortInfo(if_index=1, name="Gi1/0/1", oper_up=True, trunk=True, lag="Po1")
+    assert device_kind(port, lambda mac: "") == "lag"
+    port.neighbor = "DOA-B1F3L-SW01 (Te1/1/1)"
+    assert device_kind(port, lambda mac: "") == "switch"
+
+
+def test_poll_status_reads_links_and_counters(agent):
+    agent["mib"][sp.IF_HC_IN_OCTETS + (2,)] = _i(1000, 0x46)
+    agent["mib"][sp.IF_HC_OUT_OCTETS + (2,)] = _i(5000, 0x46)
+    statuses = sp.poll_status("127.0.0.1", "s3cret", sp.VERSION_2C, 0.3, agent["port"])
+    assert statuses[2] == sp.PortStatus(admin_up=True, oper_up=True, in_octets=1000, out_octets=5000)
+    assert statuses[7].admin_up is False and statuses[1].oper_up is False
+    assert sp.poll_status("127.0.0.1", "wrong", sp.VERSION_2C, 0.2, agent["port"]) == {}
+
+
+def test_traffic_rate_and_format():
+    assert sp.traffic_rate(1000, 2250, 5) == 2000
+    assert sp.traffic_rate(2250, 1000, 5) is None  # wrapped / reset
+    assert sp.traffic_rate(None, 1000, 5) is None
+    assert sp.format_rate(2000) == "2.0 kbps" and sp.format_rate(2.5e9) == "2.5 Gbps"
+    assert sp.format_rate(512) == "512 bps" and sp.format_rate(None) == ""
+
+
+def test_live_poll_recolours_ports_and_measures_traffic(qapp, agent, monkeypatch):
+    from NetInfoView.ui import switch_panel_window as spw
+    w = spw.SwitchPanelWindow("127.0.0.1")
+    w.show_info(_fetch(agent))
+    assert w._poll_timer.isActive() and w._poll_timer.interval() == 5000
+    clock = [100.0]
+    monkeypatch.setattr(spw.time, "monotonic", lambda: clock[0])
+    w._last_full = 100.0
+    up = sp.PortStatus(admin_up=True, oper_up=True)
+    w.apply_status({2: sp.PortStatus(True, True, 1000, 1000), 3: sp.PortStatus(True, True, 50, 50),
+                    1: up})
+    assert w.rates == {}  # one reading: no rate yet
+    clock[0] += 5
+    w.apply_status({2: sp.PortStatus(True, True, 1000 + 625_000, 1000),
+                    3: sp.PortStatus(True, True, 50, 50), 1: up})
+    assert w.rates[2] == (1_000_000.0, 0.0) and w.rates[3] == (0.0, 0.0)
+    assert w.stats[sp.CONNECTED].count.text() == "3"  # Gi1/0/1 came up
+    w.panel.select(next(p for p in w.info.ports if p.if_index == 2))
+    assert w.detail_rows()["Traffic"] == "in 1.0 Mbps · out 0 bps"
+    w.apply_status({})  # no answer: the panel stays as it was
+    assert w.rates[2] == (1_000_000.0, 0.0)
+    w.close()
+    assert not w._poll_timer.isActive()
+
+
+def test_live_poll_rereads_everything_once_a_minute(qapp, agent, monkeypatch):
+    from NetInfoView.ui import switch_panel_window as spw
+    w = spw.SwitchPanelWindow("127.0.0.1")
+    w.show_info(_fetch(agent))
+    full, quick = [], []
+    monkeypatch.setattr(w, "start", lambda: full.append(1))
+    monkeypatch.setattr(spw, "track", lambda thread: quick.append(thread) or thread)
+    monkeypatch.setattr(spw.StatusPollThread, "start", lambda self: None)
+    w._poll()
+    assert len(quick) == 1 and not full
+    w._poll_thread = None
+    w._last_full -= spw.FULL_REFRESH_SECONDS
+    w._poll()
+    assert full == [1] and len(quick) == 1
+    w._poll_thread = None
+    w.close()
+
+
+@pytest.mark.parametrize("model, word", [
+    ("WS-C4510R+E", "Slot"), ("WS-C6509-E", "Slot"), ("C9410R", "Slot"), ("C9606R", "Slot"),
+    ("C9500-24Y4C", "Switch"), ("C9300-48P", "Switch"), ("WS-C2960S-24PS-L", "Switch"), ("", "Switch"),
+])
+def test_chassis_members_are_slots(model, word):
+    from NetInfoView.ui.switch_panel_window import member_word
+    assert member_word(model) == word
+
+
+def test_fa1_management_port_is_not_on_the_panel():
+    assert sp.NOT_FRONT_PANEL.match("Fa1") and sp.NOT_FRONT_PANEL.match("FastEthernet1")
+    assert not sp.NOT_FRONT_PANEL.match("Fa1/0/1")
+
+
+@pytest.mark.parametrize("value, top", [
+    (0, 1000), (278_600, 500_000), (200_500, 250_000), (1_000_000, 1_000_000),
+    (1_200_000, 2_000_000), (9_100_000_000, 10_000_000_000),
+])
+def test_traffic_axis_fits_its_peak(value, top):
+    from NetInfoView.ui.switch_panel_window import nice_ceiling
+    assert nice_ceiling(value) == top
+
+
+def test_traffic_axis_labels():
+    from NetInfoView.ui.switch_panel_window import axis_ago, axis_rate
+    assert axis_rate(0) == "0" and axis_rate(500_000) == "500 kbps"
+    assert axis_rate(62_500) == "62.5 kbps" and axis_rate(1_500_000) == "1.5 Mbps"
+    assert axis_ago(150) == "2.5 min" and axis_ago(30) == "30 s"
+
+
+def test_live_graph_follows_the_selected_port(qapp, agent, monkeypatch):
+    from NetInfoView.ui import switch_panel_window as spw
+    monkeypatch.setattr(spw.SwitchPanelWindow, "_sample_graph", lambda self: None)
+    clock = [100.0]
+    monkeypatch.setattr(spw.time, "monotonic", lambda: clock[0])
+    w = spw.SwitchPanelWindow("127.0.0.1")
+    assert w.graph_card.isHidden()  # nothing read yet
+    w.show_info(_fetch(agent))
+    assert not w.graph_card.isHidden()  # from now on it stays, waiting for a port
+    port = next(p for p in w.info.ports if p.name == "Gi1/0/2")
+    w.panel.select(port)
+    assert not w.graph_card.isHidden() and w.graph_title.text() == "Live traffic — Gi1/0/2"
+    assert w._graph_timer.isActive() and w._graph_timer.interval() == spw.GRAPH_SECONDS * 1000
+    w.add_graph_sample(2, (1000, 2000))
+    clock[0] += 2
+    w.add_graph_sample(2, (1000, 2000))  # not refreshed by the switch yet: no false 0
+    assert list(w.graph_in) == []
+    clock[0] += 2
+    w.add_graph_sample(2, (1000 + 500_000, 2000))  # 4 s since the last change
+    assert w.graph_in[-1] == (104.0, 1_000_000.0) and w.graph_out[-1] == (104.0, 0.0)
+    assert w.chart_in.points == list(w.graph_in)
+    clock[0] += spw.GRAPH_STALE_SECONDS
+    w.add_graph_sample(2, (1000 + 500_000, 2000))  # really idle: now it's 0
+    assert w.graph_in[-1][1] == 0.0
+    w.add_graph_sample(3, (1, 1))  # a late answer for another port is ignored
+    assert len(w.graph_in) == 2
+    # The same port refreshed (the minute re-read) keeps its history ...
+    w.panel.select(next(p for p in w.info.ports if p.name == "Gi1/0/2"))
+    assert len(w.graph_in) == 2
+    # ... another port starts afresh.
+    w.panel.select(next(p for p in w.info.ports if p.name == "Gi1/0/3"))
+    assert list(w.graph_in) == [] and w.graph_title.text() == "Live traffic — Gi1/0/3"
+    w.close()
+    assert not w._graph_timer.isActive()
+
+
+def test_poll_counters_reads_one_port(agent):
+    agent["mib"][sp.IF_HC_IN_OCTETS + (2,)] = _i(1234, 0x46)
+    agent["mib"][sp.IF_HC_OUT_OCTETS + (2,)] = _i(5678, 0x46)
+    assert sp.poll_counters("127.0.0.1", "s3cret", sp.VERSION_2C, 2, 0.3, agent["port"]) == (1234, 5678)
+    agent["mib"][sp.IF_IN_OCTETS + (3,)] = _i(11, 0x41)
+    agent["mib"][sp.IF_OUT_OCTETS + (3,)] = _i(22, 0x41)
+    assert sp.poll_counters("127.0.0.1", "s3cret", sp.VERSION_2C, 3, 0.3, agent["port"]) == (11, 22)
+    assert sp.poll_counters("127.0.0.1", "s3cret", sp.VERSION_2C, 99, 0.3, agent["port"]) is None
+
+
+def test_neighbor_ip_is_shown_plain(qapp, agent, monkeypatch):
+    from NetInfoView.ui import switch_panel_window as spw
+    monkeypatch.setattr(spw.SwitchPanelWindow, "_sample_graph", lambda self: None)
+    w = spw.SwitchPanelWindow("127.0.0.1")
+    w.show_info(_fetch(agent))
+    w.panel.select(next(p for p in w.info.ports if p.name == "Te1/1/1"))
+    assert w.detail_rows()["Neighbor IP"] == "10.0.0.1"
+    assert "10.0.0.1" in w._tooltip(w.panel.current)
+    w.close()
+
+def test_cisco_err_disabled_port_is_an_error(agent):
+    agent["mib"] = switch_mib(cisco=True)
+    agent["mib"][sp.CISCO_ERR_DISABLE + (5, 1)] = _i(2)
+    agent["mib"][sp.CISCO_ERR_DISABLE + (6, 1)] = _i(99)
+    ports = {p.name: p for p in _fetch(agent).ports}
+    assert ports["Gi1/0/5"].err_disabled == "BPDU guard" and ports["Gi1/0/5"].state == sp.ERROR
+    assert ports["Gi1/0/6"].err_disabled == "cause 99"
+    shut = sp.PortInfo(if_index=1, name="x", admin_up=False, err_disabled="UDLD")
+    assert shut.state == sp.DISABLED  # shut by hand wins
+
+
+def test_rising_errors_turn_a_port_red_for_a_while(qapp, agent, monkeypatch):
+    from NetInfoView.ui import switch_panel_window as spw
+    clock = [100.0]
+    monkeypatch.setattr(spw.time, "monotonic", lambda: clock[0])
+    w = spw.SwitchPanelWindow("127.0.0.1")
+    w.show_info(_fetch(agent))
+
+    def poll(errors_in):
+        w.apply_status({2: sp.PortStatus(True, True, 0, 0, errors_in, 0),
+                        3: sp.PortStatus(True, True, 0, 0, 5, 0)})
+
+    poll(10)
+    port = next(p for p in w.info.ports if p.if_index == 2)
+    assert port.state == sp.CONNECTED  # a first reading: nothing to compare
+    clock[0] += 5
+    poll(17)
+    assert port.state == sp.ERROR and w.stats[sp.ERROR].count.text() == "1"
+    w.panel.select(port)
+    assert w.detail_rows()["Error"] == "+7 errors in the last 5 min"
+    assert w.detail_rows()["Errors (total)"] == "in 17 · out 0"
+    assert "+7 errors lately" in w._tooltip(port)
+    w.show_info(_fetch(agent))  # the minute's re-read keeps it red
+    assert next(p for p in w.info.ports if p.if_index == 2).state == sp.ERROR
+    clock[0] += spw.ERROR_HOLD_SECONDS + 1
+    poll(17)
+    assert next(p for p in w.info.ports if p.if_index == 2).state == sp.CONNECTED
+    assert 2 not in w.error_gain
+    w.close()
+
+
+def test_reading_another_switch_keeps_the_graph_card_waiting(qapp, agent, monkeypatch):
+    from NetInfoView.ui import switch_panel_window as spw
+    monkeypatch.setattr(spw.SwitchPanelWindow, "_sample_graph", lambda self: None)
+    monkeypatch.setattr(spw, "track", lambda thread: thread)
+    monkeypatch.setattr(spw.SwitchPanelThread, "start", lambda self: None)
+    w = spw.SwitchPanelWindow("127.0.0.1")
+    w.show_info(_fetch(agent))
+    w.panel.select(next(p for p in w.info.ports if p.name == "Gi1/0/2"))
+    w.graph_in.append((1.0, 5.0))
+    w.host.setText("127.0.0.2")
+    w.start()
+    assert not w.graph_card.isHidden() and w.graph_title.text() == "Live traffic"
+    assert list(w.graph_in) == [] and not w._graph_timer.isActive()
+    assert w.chart_in.placeholder == "click a port to graph its traffic"
+    w._thread = None
+    w.close()
+
+
+def test_the_community_that_answered_is_remembered_and_tried_first(qapp, agent, monkeypatch):
+    from NetInfoView.ui import switch_panel_window as spw
+    monkeypatch.setattr(spw.SwitchPanelWindow, "_sample_graph", lambda self: None)
+
+    class Settings:
+        switch_communities = "10.9.9.9 other"
+        dark_background = False
+        saved = 0
+
+        def save(self):
+            self.saved += 1
+
+    settings = Settings()
+    w = spw.SwitchPanelWindow("127.0.0.1", ["wrong", "s3cret"], settings=settings)
+    info = _fetch(agent)
+    assert info.community == "s3cret"
+    w.show_info(info)
+    assert w.community.text() == "s3cret, wrong"  # the one that answered, first
+    assert settings.switch_communities.splitlines() == ["10.9.9.9 other", "127.0.0.1 s3cret"]
+    assert settings.saved == 1
+    w.show_info(_fetch(agent))  # the same again: nothing to save
+    assert settings.saved == 1
+    assert w._communities_for("127.0.0.1", ["a", "s3cret", "b"]) == ["s3cret", "a", "b"]
+    assert w._communities_for("10.9.9.9", ["a"]) == ["other", "a"]  # worked before
+    assert w._communities_for("10.1.1.1", ["a", "b"]) == ["a", "b"]
+    asked = []
+    monkeypatch.setattr(spw, "SwitchPanelThread", lambda ip, names: asked.append(names) or
+                        type("T", (), {"done": type("S", (), {"connect": lambda *a: None})(),
+                                       "start": lambda self: None})())
+    monkeypatch.setattr(spw, "track", lambda thread: thread)
+    w.community.setText("wrong, s3cret")
+    w.start()
+    assert asked == [["s3cret", "wrong"]]
+    w._thread = None
+    w.close()
+
+
+def test_refreshes_keep_the_page_where_it_was_scrolled(qapp, agent, monkeypatch):
+    from NetInfoView.ui import switch_panel_window as spw
+    monkeypatch.setattr(spw.SwitchPanelWindow, "_sample_graph", lambda self: None)
+    w = spw.SwitchPanelWindow("127.0.0.1")
+    w.resize(1000, 500)
+    w.show()
+    w.show_info(_fetch(agent))
+    w.panel.select(next(p for p in w.info.ports if p.name == "Gi1/0/2"))
+    qapp.processEvents()
+    bar = w._page.verticalScrollBar()
+    assert bar.maximum() > 0
+    bar.setValue(bar.maximum())
+    status = {2: sp.PortStatus(True, True, 0, 0, 0, 0)}
+    w.apply_status(status)
+    w.apply_status(status)  # the first rate: a Traffic field appears
+    qapp.processEvents()
+    assert bar.value() == bar.maximum()
+    cells = [w.details.itemAt(i).widget() for i in range(w.details.count())]
+    w.apply_status(status)
+    w.apply_status({2: sp.PortStatus(True, True, 10**9, 0, 0, 0)})  # only a new rate
+    qapp.processEvents()
+    assert w.detail_rows()["Traffic"].startswith("in ") and "bps" in w.detail_rows()["Traffic"]
+    # Nothing in the detail changed: the very same widgets, not rebuilt.
+    assert [w.details.itemAt(i).widget() for i in range(w.details.count())] == cells
+    w.show_info(_fetch(agent))  # the minute's full re-read
+    qapp.processEvents()
+    assert bar.value() == bar.maximum()
+    w.close()

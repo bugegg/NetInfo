@@ -64,6 +64,9 @@ class Settings:
     #: network, so no router has to be configured.
     snmp_arp_auto: bool = True
     snmp_community: str = "public,s3cret_cc"
+    #: Switch Panel: the community each switch last answered to, one
+    #: "<ip> <community>" per line, tried first the next time.
+    switch_communities: str = ""
     #: The user name last used for SSH from the right-click menu.
     ssh_username: str = ""
     #: Speed Test's server: a server's URL ("" for Cloudflare), or a custom URL.
