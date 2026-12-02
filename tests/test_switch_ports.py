@@ -935,7 +935,7 @@ def test_show_full_config_lists_every_port(qapp, agent, monkeypatch, tmp_path):
     target = tmp_path / "sw.txt"
     monkeypatch.setattr(spw.QFileDialog, "getSaveFileName", lambda *a: (str(target), ""))
     dialog.save()
-    assert target.read_text() == text + "\n"
+    assert target.read_text(encoding="utf-8") == text + "\n"
     assert w.show_full_config("10.9.9.9") is None
     dialog.close()
     w.close()
