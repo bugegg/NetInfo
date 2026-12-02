@@ -7,7 +7,8 @@ for the Switch Panel window (ui/switch_panel_window.py) to draw. Read-only, stan
 - EtherLike-MIB dot3StatsDuplexStatus: duplex
 - BRIDGE-MIB / Q-BRIDGE-MIB: bridge port -> ifIndex, PVID, the MAC table
   (on Cisco, whose MAC table is per VLAN, through community@vlan)
-- CISCO-VLAN-MEMBERSHIP / CISCO-VTP-MIB: access VLAN and trunking on Cisco
+- CISCO-VLAN-MEMBERSHIP / CISCO-VTP-MIB: access and voice VLAN, trunking,
+  a trunk's native and allowed VLANs on Cisco
 - LLDP-MIB, CISCO-CDP-MIB: the neighbour on each port
 
 SNMPv2c GETBULK, else v1 GETNEXT, built by hand with ping/ber.py.
@@ -70,6 +71,13 @@ DOT1Q_PVID = (1, 3, 6, 1, 2, 1, 17, 7, 1, 4, 5, 1, 1)
 
 CISCO_VM_VLAN = (1, 3, 6, 1, 4, 1, 9, 9, 68, 1, 2, 2, 1, 2)
 CISCO_TRUNKING = (1, 3, 6, 1, 4, 1, 9, 9, 46, 1, 6, 1, 1, 14)
+#: vlanTrunkPortNativeVlan, and vlanTrunkPortVlansEnabled: a bitmap of the
+#: VLANs a trunk carries, 0-1023, then 1024-2047, 2048-3071, 3072-4095.
+CISCO_TRUNK_NATIVE = (1, 3, 6, 1, 4, 1, 9, 9, 46, 1, 6, 1, 1, 5)
+CISCO_TRUNK_VLANS = tuple((1, 3, 6, 1, 4, 1, 9, 9, 46, 1, 6, 1, 1, column)
+                          for column in (4, 17, 18, 19))
+#: vmVoiceVlanId: an access port's voice VLAN (1-4094; other values: none).
+CISCO_VOICE_VLAN = (1, 3, 6, 1, 4, 1, 9, 9, 68, 1, 5, 1, 1, 1)
 CISCO_VTP_VLAN_STATE = (1, 3, 6, 1, 4, 1, 9, 9, 46, 1, 3, 1, 1, 2)
 CDP_DEVICE_ID = (1, 3, 6, 1, 4, 1, 9, 9, 23, 1, 2, 1, 1, 6)
 CDP_DEVICE_PORT = (1, 3, 6, 1, 4, 1, 9, 9, 23, 1, 2, 1, 1, 7)
@@ -151,13 +159,22 @@ class PortInfo:
     duplex: str = ""
     vlan: int | None = None
     trunk: bool = False
+    #: A trunk's native VLAN and the VLANs it carries ("1,10,20-30", "all";
+    #: "" when the switch doesn't say); an access port's voice VLAN.
+    native_vlan: int | None = None
+    allowed_vlans: str = ""
+    voice_vlan: int | None = None
     macs: list[str] = field(default_factory=list)
     #: "core-sw1 (Gi1/0/48)" from LLDP or CDP; "" when nothing is heard.
     neighbor: str = ""
     #: The neighbour's management IPv4 address, from LLDP or CDP.
     neighbor_ip: str = ""
-    #: The Port-channel / LAG it's a member of ("Po1"); "" for none.
+    #: The Port-channel / LAG it's a member of ("Po1") and its ifIndex; ""/0 for none.
     lag: str = ""
+    lag_index: int = 0
+    #: A Port-channel / LAG itself (not a front-panel port), and its members' names.
+    is_lag: bool = False
+    members: list[str] = field(default_factory=list)
     #: Seconds since the link last changed; None when the switch doesn't say.
     changed_ago: float | None = None
     in_errors: int = 0
@@ -208,6 +225,8 @@ class SwitchInfo:
     #: The chassis serial; each member's, comma-separated, for a stack.
     serial: str = ""
     ports: list[PortInfo] = field(default_factory=list)
+    #: The Port-channels / LAGs, drawn apart from the front-panel ports.
+    lags: list[PortInfo] = field(default_factory=list)
     mac_table: list[MacEntry] = field(default_factory=list)
     #: Why there's no answer; "" when the switch answered.
     error: str = ""
@@ -419,6 +438,79 @@ def split_name(name: str) -> tuple[str, list[int]] | None:
     return prefix, [int(part) for part in re.split(r"[/:.]", match.group(2))]
 
 
+def vlan_ranges(vlans: list[int]) -> str:
+    """"1,10,20-30" for [1, 10, 20, 21, ..., 30]."""
+    runs: list[list[int]] = []
+    for vlan in sorted(set(vlans)):
+        if runs and vlan == runs[-1][1] + 1:
+            runs[-1][1] = vlan
+        else:
+            runs.append([vlan, vlan])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+
+
+def vlan_list(bitmaps: list[bytes]) -> str:
+    """The VLANs set in Cisco's vlanTrunkPortVlansEnabled bitmaps (VLAN 0 the
+    first byte's top bit; each next bitmap 1024 VLANs on), as ranges; "all"
+    when every VLAN they cover (1-4094, or 1-1023 from the first alone) is."""
+    vlans = [base * 1024 + byte * 8 + bit
+             for base, raw in enumerate(bitmaps[:4])
+             for byte, value in enumerate(raw[:128])
+             for bit in range(8) if value & (0x80 >> bit)]
+    vlans = [vlan for vlan in vlans if 1 <= vlan <= 4094]
+    top = 4094 if len(bitmaps) >= 4 else 1023
+    if len(vlans) >= top and set(range(1, top + 1)) <= set(vlans):
+        return "all"
+    return vlan_ranges(vlans)
+
+
+def port_config(port: PortInfo) -> str:
+    """The port's interface configuration, as far as SNMP tells, in Cisco
+    IOS style: what "show running-config interface" would mostly show, and
+    the live link state as comments. Not the real running-config."""
+    lines = [f"interface {port.descr or port.name}"]
+    if port.alias:
+        lines.append(f" description {port.alias}")
+    if port.trunk:
+        lines.append(" switchport mode trunk")
+        if port.native_vlan and port.native_vlan != 1:
+            lines.append(f" switchport trunk native vlan {port.native_vlan}")
+        if port.allowed_vlans and port.allowed_vlans != "all":
+            lines.append(f" switchport trunk allowed vlan {port.allowed_vlans}")
+    elif port.vlan:
+        lines.append(" switchport mode access")
+        if port.vlan != 1:
+            lines.append(f" switchport access vlan {port.vlan}")
+    if port.voice_vlan:
+        lines.append(f" switchport voice vlan {port.voice_vlan}")
+    if port.lag:
+        number = re.search(r"(\d+)$", port.lag)
+        lines.append(f" channel-group {number.group(1)}" if number
+                     else f" ! member of {port.lag}")
+    if not port.admin_up:
+        lines.append(" shutdown")
+    status = "administratively down" if not port.admin_up else (
+        "err-disabled (" + port.err_disabled + ")" if port.err_disabled else
+        "up" if port.oper_up else "down")
+    speed = " ".join(part for part in (format_speed(port.speed_mbps),
+                                       f"{port.duplex} duplex" if port.duplex else "") if part)
+    lines.append(f" ! link {status}" + (f", {speed}" if speed else ""))
+    lines.append("!")
+    return "\n".join(lines)
+
+
+def switch_config(info: SwitchInfo) -> str:
+    """Every front-panel port's configuration (port_config), under the
+    switch's name, in Cisco IOS style. Not the real running-config."""
+    head = [f"! {' · '.join(part for part in (info.name, info.model, info.ip) if part)}"]
+    if info.serial:
+        head.append(f"! Serial {info.serial}")
+    head += ["! Rebuilt from SNMP (IF-MIB, VLAN and trunk tables): not the running-config", "!"]
+    if info.name:
+        head += [f"hostname {info.name.split('.')[0]}", "!"]
+    return "\n".join(head + [port_config(port) for port in info.lags + info.ports]) + "\nend"
+
+
 def format_ago(seconds: float | None) -> str:
     if seconds is None:
         return ""
@@ -465,6 +557,10 @@ class Tables:
     pvid: Rows = field(default_factory=dict)
     cisco_vlan: Rows = field(default_factory=dict)
     cisco_trunking: Rows = field(default_factory=dict)
+    cisco_native: Rows = field(default_factory=dict)
+    cisco_voice: Rows = field(default_factory=dict)
+    #: {ifIndex: [bitmap of 0-1023, of 1024-2047, ...]} of each trunk.
+    cisco_trunk_vlans: dict[int, list[bytes]] = field(default_factory=dict)
     #: {(MAC, VLAN or None): ifIndex}, from whichever MAC table the switch has.
     fdb: dict[tuple[str, int | None], int] = field(default_factory=dict)
     lldp_loc_port_id: Rows = field(default_factory=dict)
@@ -549,12 +645,23 @@ def read_tables(session: Session) -> Tables:
         setattr(t, name, session.walk(oid))
     # ifAlias only for the front-panel ports: some agents (Ruijie) take
     # ~0.15 s a row over it, and have dozens of virtual interfaces.
-    t.if_alias = session.get_many(IF_ALIAS, sorted(p.if_index for p in build_ports(t)))
+    lag_indexes = {index[0] for index in t.if_descr.keys() | t.if_name.keys()
+                   if index and _is_lag(t, index[0])}
+    t.if_alias = session.get_many(IF_ALIAS, sorted({p.if_index for p in build_ports(t)} | lag_indexes))
     object_id = session.get(SYS_OBJECT_ID)
     cisco = bool(object_id) and snmp_arp.decode_oid(object_id[1])[:7] == (1, 3, 6, 1, 4, 1, 9)
     if cisco:
         t.cisco_vlan = session.walk(CISCO_VM_VLAN)
         t.cisco_trunking = session.walk(CISCO_TRUNKING)
+        trunks = sorted(index[0] for index, cell in t.cisco_trunking.items()
+                        if index and _int(cell) == 1)
+        if trunks:
+            t.cisco_native = session.get_many(CISCO_TRUNK_NATIVE, trunks)
+            for column in CISCO_TRUNK_VLANS:
+                for index, (tag, raw) in session.get_many(column, trunks).items():
+                    if tag == ber.OCTET_STRING:
+                        t.cisco_trunk_vlans.setdefault(index[0], []).append(raw)
+        t.cisco_voice = session.walk(CISCO_VOICE_VLAN)
         t.cdp_device_id = session.walk(CDP_DEVICE_ID)
         t.cdp_device_port = session.walk(CDP_DEVICE_PORT)
         t.cdp_address = session.walk(CDP_ADDRESS)
@@ -607,22 +714,7 @@ def build_ports(t: Tables) -> list[PortInfo]:
         if not port.oper_up:
             port.speed_mbps = 0
             port.duplex = ""
-
-    for index, cell in t.pvid.items():
-        port = ports.get(bridge_to_if.get(index[0], -1)) if index else None
-        if port is not None:
-            port.vlan = _int(cell)
-    for index, cell in t.cisco_vlan.items():
-        if index and index[0] in ports and _int(cell):
-            ports[index[0]].vlan = _int(cell)
-    for index, cell in t.cisco_trunking.items():
-        if index and index[0] in ports and _int(cell) == 1:
-            ports[index[0]].trunk = True
-    for (mac, _), if_index in sorted(t.fdb.items(), key=lambda item: (item[0][0], item[0][1] or 0)):
-        port = ports.get(if_index)
-        if port is not None and mac not in port.macs:
-            port.macs.append(mac)
-
+    _add_vlans_and_macs(t, ports, bridge_to_if)
     _add_lags(t, ports)
     for index, cell in t.err_disable.items():
         if index and index[0] in ports:
@@ -633,24 +725,100 @@ def build_ports(t: Tables) -> list[PortInfo]:
     return sorted(ports.values(), key=lambda p: (p.member, p.uplink_group, p.number, p.if_index))
 
 
+def _port_from_row(t: Tables, index: tuple[int, ...], name: str) -> PortInfo:
+    high = _int(t.if_high_speed.get(index))
+    port = PortInfo(
+        if_index=index[0],
+        name=name,
+        descr=_text(t.if_descr.get(index)),
+        alias=_text(t.if_alias.get(index)),
+        admin_up=_int(t.if_admin.get(index)) != 2,
+        oper_up=_int(t.if_oper.get(index)) == 1,
+        speed_mbps=high or _int(t.if_speed.get(index)) // 1_000_000,
+        duplex={2: "half", 3: "full"}.get(_int(t.duplex.get(index)), ""),
+        changed_ago=_changed_ago(t.if_last_change.get(index), t.uptime_ticks),
+        in_errors=_int(t.if_in_errors.get(index)),
+        out_errors=_int(t.if_out_errors.get(index)),
+    )
+    if not port.oper_up:
+        port.speed_mbps = 0
+        port.duplex = ""
+    return port
+
+
+def _lag_name(t: Tables, if_index: int) -> str:
+    return _text(t.if_name.get((if_index,))) or _text(t.if_descr.get((if_index,)))
+
+
+def _is_lag(t: Tables, if_index: int) -> bool:
+    return (_int(t.if_type.get((if_index,))) == LAG_TYPE
+            or bool(_LAG_NAME.match(_lag_name(t, if_index).replace(" ", ""))))
+
+
+def build_lags(t: Tables, ports: list[PortInfo]) -> list[PortInfo]:
+    """The Port-channels / LAGs, each with its member ports' names (those
+    on the panel: build_ports sets each member's lag). Numbered for the
+    panel by their own number (Po12 -> 12)."""
+    bridge_to_if = _bridge_to_if(t.base_port_if_index)
+    lags: dict[int, PortInfo] = {}
+    for index in t.if_descr.keys() | t.if_name.keys():
+        if not index or index[0] in lags or not _is_lag(t, index[0]):
+            continue
+        name = _lag_name(t, index[0])
+        parts = split_name(name)
+        if not name or parts is None:
+            continue
+        lag = _port_from_row(t, index, name)
+        lag.is_lag = True
+        lag.number = parts[1][-1]
+        lags[index[0]] = lag
+    _add_vlans_and_macs(t, lags, bridge_to_if)
+    for port in ports:
+        if port.lag_index in lags:
+            lags[port.lag_index].members.append(port.name)
+    return sorted(lags.values(), key=lambda p: (p.number, p.if_index))
+
+
+def _add_vlans_and_macs(t: Tables, ports: dict[int, PortInfo], bridge_to_if: dict[int, int]) -> None:
+    """VLAN, trunking (native, allowed, voice VLANs) and learned MACs."""
+    for index, cell in t.pvid.items():
+        port = ports.get(bridge_to_if.get(index[0], -1)) if index else None
+        if port is not None:
+            port.vlan = _int(cell)
+    for index, cell in t.cisco_vlan.items():
+        if index and index[0] in ports and _int(cell):
+            ports[index[0]].vlan = _int(cell)
+    for index, cell in t.cisco_trunking.items():
+        if index and index[0] in ports and _int(cell) == 1:
+            ports[index[0]].trunk = True
+    for index, cell in t.cisco_native.items():
+        if index and index[0] in ports and _int(cell):
+            ports[index[0]].native_vlan = _int(cell)
+    for if_index, bitmaps in t.cisco_trunk_vlans.items():
+        if if_index in ports:
+            ports[if_index].allowed_vlans = vlan_list(bitmaps)
+    for index, cell in t.cisco_voice.items():
+        if index and index[0] in ports and 1 <= _int(cell) <= 4094:
+            ports[index[0]].voice_vlan = _int(cell)
+    for (mac, _), if_index in sorted(t.fdb.items(), key=lambda item: (item[0][0], item[0][1] or 0)):
+        port = ports.get(if_index)
+        if port is not None and mac not in port.macs:
+            port.macs.append(mac)
+
+
 def _add_lags(t: Tables, ports: dict[int, PortInfo]) -> None:
     """Each port's Port-channel: from ifStackTable (a LAG interface over the
     port), else IEEE8023-LAG-MIB."""
-    def name(if_index: int) -> str:
-        return _text(t.if_name.get((if_index,))) or _text(t.if_descr.get((if_index,)))
-
-    def is_lag(if_index: int) -> bool:
-        return (_int(t.if_type.get((if_index,))) == LAG_TYPE
-                or bool(_LAG_NAME.match(name(if_index).replace(" ", ""))))
-
     for index in t.if_stack:
-        if len(index) == 2 and index[1] in ports and index[0] and is_lag(index[0]):
-            ports[index[1]].lag = name(index[0])
+        if len(index) == 2 and index[1] in ports and index[0] and _is_lag(t, index[0]):
+            ports[index[1]].lag = _lag_name(t, index[0])
+            ports[index[1]].lag_index = index[0]
     for index, cell in t.lag_attached.items():
         aggregate = _int(cell)
         if (index and index[0] in ports and not ports[index[0]].lag
                 and aggregate and aggregate != index[0]):
-            ports[index[0]].lag = name(aggregate)
+            ports[index[0]].lag = _lag_name(t, aggregate)
+            ports[index[0]].lag_index = aggregate
 
 
 def _add_neighbors(t: Tables, ports: dict[int, PortInfo], bridge_to_if: dict[int, int]) -> None:
@@ -871,7 +1039,8 @@ def fetch(ip: str, communities: list[str], timeout: float = DEFAULT_TIMEOUT,
         info.ports = build_ports(tables)
         split_uplinks_by_model(info.ports, info.model)
         info.ports.sort(key=lambda p: (p.member, p.uplink_group, p.number, p.if_index))
-        info.mac_table = build_mac_table(tables, info.ports)
+        info.lags = build_lags(tables, info.ports)
+        info.mac_table = build_mac_table(tables, info.ports + info.lags)
     if not info.ports:
         info.error = "The switch answered but listed no Ethernet ports"
     return info

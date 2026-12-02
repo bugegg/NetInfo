@@ -1,8 +1,9 @@
-"""Switch Panel window: a switch's front panel drawn from SNMP
-(ping/switch_ports.py), each port coloured by its state and marked with the
-kind of device behind it; clicking one shows its details (interface,
-status, speed, VLAN, the devices behind it and the LLDP/CDP neighbour), and
-the switch's whole MAC address table can be searched below. Read-only."""
+"""Switch Panel window: the front panels of one or more switches drawn from
+SNMP (ping/switch_ports.py), each port coloured by its state and marked with
+the kind of device behind it; clicking one shows its details (interface,
+status, speed, VLAN, the devices behind it and the LLDP/CDP neighbour) and
+its configuration as far as SNMP tells, and every switch's MAC address table
+can be searched below, all together. Read-only."""
 
 from __future__ import annotations
 
@@ -19,6 +20,10 @@ import time
 from PyQt6.QtGui import QAction, QColor, QFont, QPainter, QPainterPath, QPen, QStandardItem, QStandardItemModel
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QPlainTextEdit,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -75,6 +80,10 @@ ERROR_HOLD_SECONDS = 300
 #: The graphs' colours: one series each, so the title names it (no legend).
 IN_COLOR, OUT_COLOR = "#2a78ff", "#8a5cf6"
 
+#: Outline of the ports bound to the selected one: a Port-channel's
+#: members, or a member's Port-channel and its other members.
+RELATED_COLOR = "#ffb020"
+
 #: Entries per row of the legend under the panel.
 LEGEND_COLUMNS = 8
 #: Fields per row of the port detail grid.
@@ -91,6 +100,7 @@ KINDS = {
     "switch": ("switch", "Switch"),
     "wlc": ("wlc", "Wireless controller"),
     "ap": ("accesspoint", "Access point"),
+    "hub": ("hub", "Hub / unmanaged switch"),
     "server": ("server", "Server"),
     "nas": ("nas", "NAS / Storage"),
     "pc": ("laptop", "PC / Laptop"),
@@ -164,12 +174,32 @@ _PC_VENDORS = ("dell", "hewlett", "hp inc", "lenovo", "apple", "intel", "asustek
                "gigabyte", "acer", "microsoft", "liteon", "azurewave", "samsung")
 
 
+#: A port described as a link to somewhere ("Link To A10_1", "Uplink-Core").
+_LINK_ALIAS = re.compile(r"\blink\b|uplink|\bto[\s_-]", re.I)
+
+
+def is_hub(port: PortInfo) -> bool:
+    """A hub or unmanaged switch behind an access port: a few devices
+    (2 to UPLINK_MACS MACs) with no LLDP/CDP neighbour and no trunk. An IP
+    phone with a PC behind it (2 MACs on a voice-VLAN port) isn't one, nor
+    a 10G+ port or one described as a link: those go to other network gear."""
+    if port.state != CONNECTED or port.neighbor or port.trunk or port.lag:
+        return False
+    if port.speed_mbps >= 10_000 or _LINK_ALIAS.search(port.alias):
+        return False
+    if len(port.macs) == 2 and port.voice_vlan:
+        return False
+    return 2 <= len(port.macs) <= switch_ports.UPLINK_MACS
+
+
 def device_kind(port: PortInfo, vendor_of: Callable[[str], str]) -> str:
     """What's on a live port: a key of KINDS, or "" when nothing tells."""
     if port.state not in (CONNECTED, UPLINK):
         return ""
     text = f"{port.alias} {port.neighbor}"
     vendors = " ".join(vendor_of(mac) for mac in port.macs[:4]).lower()
+    if port.is_lag:  # a Port-channel: its description may tell, its MACs don't
+        return next((kind for kind, pattern, _, _ in _RULES if pattern.search(text)), "lag")
     for kind, pattern, kind_vendors, most_macs in _RULES:
         if pattern.search(text):
             return kind
@@ -177,13 +207,16 @@ def device_kind(port: PortInfo, vendor_of: Callable[[str], str]) -> str:
             return kind
     if port.state == CONNECTED and len(port.macs) == 1 and any(v in vendors for v in _PC_VENDORS):
         return "pc"
+    if is_hub(port):
+        return "hub"
     if port.lag:
         return "lag"
     return "uplink" if port.state == UPLINK else ""
 
 
 #: The MAC table's columns.
-MAC_COLUMNS = ("Port", "VLAN", "MAC address", "Device", "Vendor", "Port description")
+MAC_COLUMNS = ("Switch", "Port", "VLAN", "MAC address", "Device", "Vendor", "Port description")
+SWITCH_COLUMN, PORT_COLUMN, MAC_COLUMN = 0, 1, 3
 _HEX = set("0123456789abcdef")
 
 
@@ -192,14 +225,21 @@ def _mac_digits(text: str) -> str:
 
 
 class MacFilter(QSortFilterProxyModel):
-    """Keeps the MAC rows any of whose cells contains the search text; a
-    MAC matches however it's written (3c52.820a, 3C-52-82, 3c:52:82)."""
+    """Keeps the MAC rows of the selected port, if one is set, any of whose
+    cells contains the search text; a MAC matches however it's written
+    (3c52.820a, 3C-52-82, 3c:52:82)."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._text = ""
         self._digits = ""
+        #: (switch ip, ifIndex) whose MACs alone are shown; None for all.
+        self.port: tuple[str, int] | None = None
         self.setSortCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+
+    def set_port(self, port: tuple[str, int] | None) -> None:
+        self.port = port
+        self.invalidateFilter()
 
     def set_text(self, text: str) -> None:
         self._text = text.strip().lower()
@@ -208,14 +248,19 @@ class MacFilter(QSortFilterProxyModel):
         self.invalidateFilter()
 
     def filterAcceptsRow(self, row: int, parent: QModelIndex) -> bool:
+        model = self.sourceModel()
+        if self.port is not None:
+            here = (model.index(row, SWITCH_COLUMN, parent).data(Qt.ItemDataRole.UserRole + 1),
+                    model.index(row, PORT_COLUMN, parent).data(Qt.ItemDataRole.UserRole + 1))
+            if here != self.port:
+                return False
         if not self._text:
             return True
-        model = self.sourceModel()
         for column in range(model.columnCount()):
             text = str(model.index(row, column, parent).data() or "").lower()
             if self._text in text:
                 return True
-            if column == 2 and self._digits and self._digits in _mac_digits(text):
+            if column == MAC_COLUMN and self._digits and self._digits in _mac_digits(text):
                 return True
         return False
 
@@ -249,14 +294,14 @@ def member_word(model: str) -> str:
 
 
 class CounterPollThread(QThread):
-    done = pyqtSignal(int, object)  # ifIndex, (octets in, octets out) or None
+    done = pyqtSignal(str, int, object)  # ip, ifIndex, (octets in, octets out) or None
 
     def __init__(self, ip: str, community: str, version: int, if_index: int) -> None:
         super().__init__()
         self._args = (ip, community, version, if_index)
 
     def run(self) -> None:
-        self.done.emit(self._args[3], switch_ports.poll_counters(*self._args))
+        self.done.emit(self._args[0], self._args[3], switch_ports.poll_counters(*self._args))
 
 
 def axis_rate(bps: float) -> str:
@@ -411,14 +456,14 @@ class TrafficChart(QWidget):
 
 
 class StatusPollThread(QThread):
-    done = pyqtSignal(object)  # {ifIndex: switch_ports.PortStatus}
+    done = pyqtSignal(str, object)  # ip, {ifIndex: switch_ports.PortStatus}
 
     def __init__(self, ip: str, community: str, version: int) -> None:
         super().__init__()
         self._args = (ip, community, version)
 
     def run(self) -> None:
-        self.done.emit(switch_ports.poll_status(*self._args))
+        self.done.emit(self._args[0], switch_ports.poll_status(*self._args))
 
 
 class PanelView(QWidget):
@@ -428,6 +473,8 @@ class PanelView(QWidget):
     Click a port to select it."""
 
     selected = pyqtSignal(object)  # PortInfo
+    #: The selected port clicked again.
+    reclicked = pyqtSignal(object)  # PortInfo
 
     BOX_W, BOX_H, GAP, PAD = 46, 50, 7, 18
     LABEL_W = 64
@@ -520,6 +567,24 @@ class PanelView(QWidget):
             y += rows_height + self.pad
             self._panels.append(QRectF(0, top, 0, y - top))
             y += 12
+        if info.lags:
+            # The Port-channels, in a block of their own under the ports.
+            top = y
+            y += self.pad
+            x0 = self.pad + self.LABEL_W
+            per_row = max(6, int((width - x0 - self.pad + self.gap) // step)) if width else 12
+            rows = (len(info.lags) + per_row - 1) // per_row
+            rows_height = (self.box_h + self.gap) * rows - self.gap
+            self._labels.append((QRectF(self.pad, y, self.LABEL_W, rows_height), "Port-\nchannel"))
+            for n, lag in enumerate(info.lags):
+                row, column = divmod(n, per_row)
+                self._rects.append((QRectF(x0 + column * step, y + row * (self.box_h + self.gap),
+                                           self.box_w, self.box_h), lag))
+            used = min(len(info.lags), per_row)
+            width = max(width, x0 + used * step - self.gap + self.pad)
+            y += rows_height + self.pad
+            self._panels.append(QRectF(0, top, 0, y - top))
+            y += 12
         for panel in self._panels:
             panel.setWidth(width)
         self._size = QSize(int(width) + 1, int(max(0.0, y - 12)) + 1)
@@ -536,6 +601,18 @@ class PanelView(QWidget):
     def minimumSizeHint(self) -> QSize:
         return self._size
 
+    def related(self) -> set[int]:
+        """The ifIndexes bound to the selected port: a Port-channel's
+        members, or a member's Port-channel and its other members."""
+        current = self.current
+        if current is None:
+            return set()
+        lag = current.if_index if current.is_lag else current.lag_index
+        if not lag:
+            return set()
+        bound = {port.if_index for _, port in self._rects if port.lag_index == lag} | {lag}
+        return bound - {current.if_index}
+
     def port_at(self, pos: QPointF) -> PortInfo | None:
         return next((port for rect, port in self._rects if rect.contains(pos)), None)
 
@@ -548,7 +625,10 @@ class PanelView(QWidget):
     def mousePressEvent(self, event) -> None:
         port = self.port_at(event.position())
         if port is not None and event.button() == Qt.MouseButton.LeftButton:
-            self.select(port)
+            if self.current is not None and port.if_index == self.current.if_index:
+                self.reclicked.emit(port)
+            else:
+                self.select(port)
 
     def mouseMoveEvent(self, event) -> None:
         port = self.port_at(event.position())
@@ -578,7 +658,10 @@ class PanelView(QWidget):
         number_font = QFont(fonts.mono(QFont(self.font())))  # the cache's own copy stays as is
         number_font.setPixelSize(14 if self.box_w >= 40 else 12 if self.box_w >= 32 else 11)
         number_font.setBold(True)
+        lag_font = QFont(number_font)
+        lag_font.setPixelSize(max(9, number_font.pixelSize() - 3))
         painter.setFont(number_font)
+        related = self.related()
         for rect, port in self._rects:
             state = port.state
             painter.setPen(QPen(QColor("#2a3550"), 1) if state == DISABLED else Qt.PenStyle.NoPen)
@@ -588,18 +671,24 @@ class PanelView(QWidget):
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.setPen(QPen(QColor("#ffffff"), 2.5))
                 painter.drawRoundedRect(rect.adjusted(1.5, 1.5, -1.5, -1.5), 6, 6)
+            elif port.if_index in related:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor(RELATED_COLOR), 2.5, Qt.PenStyle.DashLine))
+                painter.drawRoundedRect(rect.adjusted(1.5, 1.5, -1.5, -1.5), 6, 6)
+            label = f"Po{port.number}" if port.is_lag else str(port.number)
+            painter.setFont(lag_font if len(label) > 3 else number_font)
             kind = self.kinds.get(port.if_index, "")
             painter.setPen(QColor("#ffffff") if state != NOT_CONNECTED else QColor("#e6e9ee"))
             if kind:
                 painter.drawText(QRectF(rect.left(), rect.top() + 4, rect.width(), 18),
-                                 Qt.AlignmentFlag.AlignCenter, str(port.number))
+                                 Qt.AlignmentFlag.AlignCenter, label)
                 side = 18 if self.box_w >= 36 else 14
                 icon = glyphs.pixmap(KINDS[kind][0], "#ffffff", side)
                 painter.drawPixmap(QPointF(rect.center().x() - side / 2,
                                            rect.bottom() - side - 5), icon)
             else:
                 painter.drawText(QRectF(rect.left(), rect.top() + 4, rect.width(), 18),
-                                 Qt.AlignmentFlag.AlignCenter, str(port.number))
+                                 Qt.AlignmentFlag.AlignCenter, label)
 
 
 class StatCard(QFrame):
@@ -623,9 +712,154 @@ class StatCard(QFrame):
         layout.addWidget(self.count)
 
 
+def parse_hosts(text: str) -> list[str]:
+    """The addresses typed in the Switches field, in order, each once:
+    "10.0.0.1, 10.0.0.2 10.0.0.3" (commas, semicolons or spaces)."""
+    return list(dict.fromkeys(part for part in re.split(r"[,;\s]+", text) if part))
+
+
+class SwitchSection(QWidget):
+    """One switch in the panel card: its name, address and serial over its
+    front panel, and everything the live refresh keeps for it."""
+
+    remove_requested = pyqtSignal(str)  # ip
+    config_requested = pyqtSignal(str)  # ip
+
+    def __init__(self, ip: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.ip = ip
+        self.info: SwitchInfo | None = None
+        #: Why the last read failed; "" when it didn't.
+        self.error = ""
+        self.thread: SwitchPanelThread | None = None
+        self.poll_thread: StatusPollThread | None = None
+        self.last_full = 0.0
+        #: ifIndex -> (when, octets in, octets out) at the last poll, and the
+        #: rates (bits/s in, out) worked out from the two latest.
+        self.counters: dict[int, tuple[float, int | None, int | None]] = {}
+        self.rates: dict[int, tuple[float | None, float | None]] = {}
+        #: ifIndex -> (errors in, errors out) at the last poll, and until when
+        #: a port whose errors went up stays red, with how many it gained.
+        self.error_counts: dict[int, tuple[int | None, int | None]] = {}
+        self.error_until: dict[int, float] = {}
+        self.error_gain: dict[int, int] = {}
+
+        self.title = QLabel(ip)
+        self.title.setObjectName("panelTitle")
+        self.title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.subtitle = QLabel(f"{ip} · reading over SNMP…")
+        self.subtitle.setObjectName("muted")
+        fonts.use_mono(self.subtitle)
+        self.remove = QToolButton()
+        self.remove.setObjectName("removeButton")
+        self.remove.setToolTip("Remove this switch from the panel")
+        self.remove.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.remove.clicked.connect(lambda: self.remove_requested.emit(self.ip))
+        self.full_config = QToolButton()
+        self.full_config.setObjectName("ghostButton")
+        self.full_config.setText("Show full config")
+        self.full_config.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.full_config.setIconSize(QSize(14, 14))
+        self.full_config.setToolTip("Every port's configuration, as far as SNMP tells")
+        self.full_config.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.full_config.setEnabled(False)  # until the switch is read
+        self.full_config.clicked.connect(lambda: self.config_requested.emit(self.ip))
+        self.panel = PanelView()
+        self.scroll = QScrollArea()
+        self.scroll.setObjectName("panelScroll")
+        self.scroll.setWidget(self.panel)
+        self.scroll.setWidgetResizable(False)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.scroll.viewport().setAutoFillBackground(False)
+        self.scroll.setFixedHeight(0)
+        self.panel.setAutoFillBackground(False)
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        titles.addWidget(self.title)
+        titles.addWidget(self.subtitle)
+        head = QHBoxLayout()
+        head.addLayout(titles, 1)
+        head.addWidget(self.full_config, 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addSpacing(6)
+        head.addWidget(self.remove, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        layout.addLayout(head)
+        layout.addWidget(self.scroll)
+
+    @property
+    def name(self) -> str:
+        """The switch's name, else its address."""
+        return (self.info.name if self.info else "") or self.ip
+
+    def fit_scroll(self) -> None:
+        """The panel's full height, plus room for the side scroll bar when
+        it's wider than its card; the page scrolls for a tall stack."""
+        size = self.panel.sizeHint()
+        bar = self.scroll.horizontalScrollBar().sizeHint().height()
+        wide = size.width() > self.scroll.viewport().width() + 2
+        self.scroll.setFixedHeight(min(size.height() + (bar if wide else 0) + 2, 1200))
+
+
+class ConfigDialog(QDialog):
+    """A switch's full config (switch_ports.switch_config), to read, copy
+    or save as a text file."""
+
+    def __init__(self, title: str, text: str, file_name: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle(f"Full config — {title}")
+        self.resize(760, 820)
+        self._file_name = file_name
+        self.text = QPlainTextEdit(text)
+        self.text.setReadOnly(True)
+        self.text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        fonts.use_mono(self.text)
+        self.copy_button = QToolButton()
+        self.copy_button.setText("Copy")
+        self.copy_button.clicked.connect(self.copy)
+        # Back to "Copy" after a moment; the dialog's own timer, so closing
+        # it first doesn't leave one behind to touch a deleted button.
+        self._copied = QTimer(self)
+        self._copied.setSingleShot(True)
+        self._copied.timeout.connect(lambda: self.copy_button.setText("Copy"))
+        save = QToolButton()
+        save.setText("Save…")
+        save.clicked.connect(self.save)
+        close = QToolButton()
+        close.setText("Close")
+        close.clicked.connect(self.close)
+        buttons = QHBoxLayout()
+        note = QLabel("Rebuilt from SNMP, not the switch's running-config.")
+        note.setObjectName("muted")
+        buttons.addWidget(note, 1)
+        for button in (self.copy_button, save, close):
+            button.setMinimumWidth(80)
+            buttons.addWidget(button)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.text, 1)
+        layout.addLayout(buttons)
+
+    def copy(self) -> None:
+        QApplication.clipboard().setText(self.text.toPlainText())
+        self.copy_button.setText("Copied")
+        self._copied.start(1500)
+
+    def save(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Save config", self._file_name,
+                                              "Text files (*.txt);;All files (*)")
+        if path:
+            with open(path, "w", encoding="utf-8") as file:
+                file.write(self.text.toPlainText() + "\n")
+
+
 class SwitchPanelWindow(QWidget):
-    """A non-modal window: a switch's address and SNMP community, then its
-    front panel, the details of the port clicked and its MAC table."""
+    """A non-modal window: the switches' addresses and SNMP community, then
+    each one's front panel, the details of the port clicked and all their
+    MAC tables in one."""
 
     def __init__(self, ip: str = "", communities: list[str] | None = None,
                  parent: QWidget | None = None, device_lookup: DeviceLookup | None = None,
@@ -642,25 +876,17 @@ class SwitchPanelWindow(QWidget):
         self._communities = communities or ["public"]
         self._device_lookup = device_lookup or (lambda mac: "")
         self._vendor_lookup = vendor_lookup or (lambda mac: "")
-        self._thread: SwitchPanelThread | None = None
-        self._poll_thread: StatusPollThread | None = None
-        self.info: SwitchInfo | None = None
+        #: The switches shown, by address, in the order typed.
+        self.sections: dict[str, SwitchSection] = {}
+        #: The switch whose port is selected (else the first).
+        self._active: SwitchSection | None = None
         #: What the port detail shows, to leave it be when that's unchanged.
         self._shown: tuple | None = None
         self._rows: list[tuple[str, str]] | None = None
-        #: ifIndex -> (when, octets in, octets out) at the last poll, and the
-        #: rates (bits/s in, out) worked out from the two latest.
-        self._counters: dict[int, tuple[float, int | None, int | None]] = {}
-        self.rates: dict[int, tuple[float | None, float | None]] = {}
-        self._last_full = 0.0
-        #: ifIndex -> (errors in, errors out) at the last poll, and until when
-        #: a port whose errors went up stays red, with how many it gained.
-        self._error_counts: dict[int, tuple[int | None, int | None]] = {}
-        self._error_until: dict[int, float] = {}
-        self.error_gain: dict[int, int] = {}
         self._poll_timer = QTimer(self)
         self._poll_timer.timeout.connect(self._poll)
-        #: The live graph: which port, its last reading, and the rates since.
+        #: The live graph: which switch and port, its last reading, the rates since.
+        self._graph_ip: str | None = None
         self._graph_port: int | None = None
         self._graph_last: tuple[float, int, int] | None = None
         self.graph_in: deque[tuple[float, float]] = deque(maxlen=GRAPH_POINTS + 1)
@@ -690,10 +916,13 @@ class SwitchPanelWindow(QWidget):
         header.addLayout(titles)
         header.addStretch(1)
 
-        # -- switch + community + Run scan ------------------------------------
+        # -- switches + community + Run scan -----------------------------------
         self.host = QLineEdit(ip)
         self.host.setObjectName("field")
-        self.host.setPlaceholderText("Switch IP address")
+        self.host.setPlaceholderText("Add a switch IP and press Enter")
+        self.host.setToolTip("Each switch typed is added under the ones already shown\n"
+                             "(several at once: separated by commas or spaces);\n"
+                             "Run scan with the field empty reads them all again")
         self.host.returnPressed.connect(self.start)
         self.community = QLineEdit(", ".join(self._communities))
         self.community.setObjectName("field")
@@ -719,42 +948,30 @@ class SwitchPanelWindow(QWidget):
         form_layout = QHBoxLayout(form)
         form_layout.setContentsMargins(18, 12, 12, 12)
         form_layout.setSpacing(12)
-        form_layout.addWidget(QLabel("Switch:"))
-        form_layout.addWidget(self.host, 2)
+        form_layout.addWidget(QLabel("Switches:"))
+        form_layout.addWidget(self.host, 3)
         form_layout.addSpacing(20)
         form_layout.addWidget(QLabel("SNMP community:"))
-        form_layout.addWidget(self.community, 3)
+        form_layout.addWidget(self.community, 2)
         form_layout.addSpacing(8)
         form_layout.addWidget(self.button)
 
-        # -- counts ------------------------------------------------------------
+        # -- counts (all switches together) ------------------------------------
         self.stats = {state: StatCard(state) for state in STATE_LABELS}
         stats = QHBoxLayout()
         stats.setSpacing(12)
         for card in self.stats.values():
             stats.addWidget(card, 1)
 
-        # -- front panel card --------------------------------------------------
-        self.title = QLabel("No switch read yet")
-        self.title.setObjectName("panelTitle")
-        self.title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.subtitle = QLabel("Type a switch's IP address and press Run scan.")
-        self.subtitle.setObjectName("muted")
-        fonts.use_mono(self.subtitle)
-        self.panel = PanelView()
-        self.panel.describe = self._tooltip
-        self.panel.selected.connect(self._show_port)
-        scroll = QScrollArea()
-        scroll.setObjectName("panelScroll")
-        scroll.setWidget(self.panel)
-        scroll.setWidgetResizable(False)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self._scroll = scroll
-        scroll.installEventFilter(self)  # refit the ports when its width changes
-        scroll.viewport().setAutoFillBackground(False)
-        self.panel.setAutoFillBackground(False)
+        # -- front panels card: one section per switch ---------------------------
+        self.empty_title = QLabel("No switch read yet")
+        self.empty_title.setObjectName("panelTitle")
+        self.empty_subtitle = QLabel("Type one or more switch IP addresses and press Run scan.")
+        self.empty_subtitle.setObjectName("muted")
+        fonts.use_mono(self.empty_subtitle)
+        self._sections_box = QVBoxLayout()
+        self._sections_box.setContentsMargins(0, 0, 0, 0)
+        self._sections_box.setSpacing(22)
         self.legend = QWidget()
         # The port states on one row, the device kinds shown below them,
         # LEGEND_COLUMNS to a row.
@@ -768,15 +985,10 @@ class SwitchPanelWindow(QWidget):
         panel_layout = QVBoxLayout(panel_card)
         panel_layout.setContentsMargins(18, 14, 18, 14)
         panel_layout.setSpacing(6)
-        titles_box = QVBoxLayout()
-        titles_box.setSpacing(2)
-        titles_box.addWidget(self.title)
-        titles_box.addWidget(self.subtitle)
-        panel_head = QHBoxLayout()
-        panel_head.addLayout(titles_box, 1)
-        panel_layout.addLayout(panel_head)
+        panel_layout.addWidget(self.empty_title)
+        panel_layout.addWidget(self.empty_subtitle)
+        panel_layout.addLayout(self._sections_box)
         panel_layout.addSpacing(6)
-        panel_layout.addWidget(scroll)
         panel_layout.addWidget(self.legend)
 
         # -- port detail card --------------------------------------------------
@@ -785,6 +997,15 @@ class SwitchPanelWindow(QWidget):
         self.port_pill = QLabel()
         self.port_pill.setObjectName("pill")
         self.port_pill.setVisible(False)
+        self.config_button = QToolButton()
+        self.config_button.setObjectName("ghostButton")
+        self.config_button.setText("Show config")
+        self.config_button.setCheckable(True)
+        self.config_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.config_button.setIconSize(QSize(14, 14))
+        self.config_button.setToolTip("The port's configuration, as far as SNMP tells")
+        self.config_button.setVisible(False)
+        self.config_button.toggled.connect(self._toggle_config)
         # A full-width strip between the panel and the MAC table: the title
         # and state on top, then the fields in a grid, label over value.
         head = QHBoxLayout()
@@ -792,11 +1013,30 @@ class SwitchPanelWindow(QWidget):
         head.addWidget(self.port_title)
         head.addWidget(self.port_pill, 0, Qt.AlignmentFlag.AlignVCenter)
         head.addStretch(1)
+        head.addWidget(self.config_button, 0, Qt.AlignmentFlag.AlignVCenter)
         self.details = QGridLayout()
         self.details.setHorizontalSpacing(28)
         self.details.setVerticalSpacing(12)
         for column in range(DETAIL_COLUMNS):
             self.details.setColumnStretch(column, 1)
+        # The port's config, under the fields, shown by Show config.
+        self.config_text = QLabel()
+        self.config_text.setObjectName("configText")
+        fonts.use_mono(self.config_text)
+        self.config_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.config_text.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        config_note = QLabel("Rebuilt from what SNMP tells (IF-MIB, VLAN and trunk tables), "
+                             "not the switch's running-config.")
+        config_note.setObjectName("muted")
+        config_note.setWordWrap(True)
+        self.config_box = QWidget()
+        config_layout = QVBoxLayout(self.config_box)
+        config_layout.setContentsMargins(0, 4, 0, 0)
+        config_layout.setSpacing(6)
+        config_layout.addWidget(self.config_text)
+        config_layout.addWidget(config_note)
+        self.config_box.setVisible(False)
+
         # -- live traffic graph card: the selected port, In and Out apart ---------
         self.graph_title = QLabel("Live traffic")
         self.graph_title.setObjectName("panelTitle")
@@ -829,13 +1069,14 @@ class SwitchPanelWindow(QWidget):
         detail_layout.setSpacing(10)
         detail_layout.addLayout(head)
         detail_layout.addLayout(self.details)
+        detail_layout.addWidget(self.config_box)
 
-        # -- MAC address table card ---------------------------------------------
+        # -- MAC address table card (every switch's) -----------------------------
         mac_title = QLabel("MAC Address Table")
         mac_title.setObjectName("panelTitle")
         self.mac_search = QLineEdit()
         self.mac_search.setObjectName("field")
-        self.mac_search.setPlaceholderText("Search MAC, port, VLAN, device or vendor")
+        self.mac_search.setPlaceholderText("Search MAC, switch, port, VLAN, device or vendor")
         self.mac_search.setClearButtonEnabled(True)
         self.mac_search.setMinimumWidth(320)
         self._search_icon = QAction(self.mac_search)
@@ -847,6 +1088,17 @@ class SwitchPanelWindow(QWidget):
         mac_top = QHBoxLayout()
         mac_top.addWidget(mac_title)
         mac_top.addStretch(1)
+        # The clicked port's MACs only, until this chip is clicked.
+        self.port_chip = QToolButton()
+        self.port_chip.setObjectName("portChip")
+        self.port_chip.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.port_chip.setLayoutDirection(Qt.LayoutDirection.RightToLeft)  # the × after the text
+        self.port_chip.setIconSize(QSize(12, 12))
+        self.port_chip.setToolTip("Showing this port's MACs only: click to show every port's")
+        self.port_chip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.port_chip.clicked.connect(self.show_all_macs)
+        self.port_chip.setVisible(False)
+        mac_top.addWidget(self.port_chip)
         mac_top.addWidget(self.mac_search)
         mac_top.addWidget(self.mac_count)
         self.mac_model = QStandardItemModel(0, len(MAC_COLUMNS), self)
@@ -857,7 +1109,7 @@ class SwitchPanelWindow(QWidget):
         self.mac_view.setObjectName("macTable")
         self.mac_view.setModel(self.mac_proxy)
         self.mac_view.setSortingEnabled(True)
-        self.mac_view.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+        self.mac_view.sortByColumn(SWITCH_COLUMN, Qt.SortOrder.AscendingOrder)
         self.mac_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.mac_view.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.mac_view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -868,9 +1120,10 @@ class SwitchPanelWindow(QWidget):
         header_view.setStretchLastSection(True)
         header_view.setHighlightSections(False)
         header_view.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        for column, width in enumerate((100, 56, 160, 150, 190)):
+        for column, width in enumerate((150, 100, 56, 160, 150, 190)):
             header_view.resizeSection(column, width)
         header_view.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.mac_view.setColumnHidden(SWITCH_COLUMN, True)  # until there are two
         self.mac_view.clicked.connect(self._mac_clicked)
         self.status = QLabel("")
         self.status.setObjectName("muted")
@@ -906,7 +1159,7 @@ class SwitchPanelWindow(QWidget):
         layout.addLayout(header)
         layout.addWidget(form)
         layout.addLayout(stats)
-        # Each card gets the whole width: the panel (48 ports and the module
+        # Each card gets the whole width: the panels (48 ports and the module
         # ports fit), the clicked port's detail, then the MAC table.
         layout.addWidget(panel_card)
         layout.addWidget(self.graph_card)
@@ -915,6 +1168,49 @@ class SwitchPanelWindow(QWidget):
         self.apply_theme()
         self._clear_details("Click a port to see its details.")
         self._fill_legend(set())
+
+    # --- the switch the port detail is about ---
+
+    @property
+    def active(self) -> SwitchSection | None:
+        return self._active
+
+    @property
+    def info(self) -> SwitchInfo | None:
+        """The selected port's switch (else the first one read)."""
+        return self._active.info if self._active else None
+
+    @property
+    def panel(self) -> PanelView | None:
+        return self._active.panel if self._active else None
+
+    @property
+    def title(self) -> QLabel:
+        return self._active.title if self._active else self.empty_title
+
+    @property
+    def subtitle(self) -> QLabel:
+        return self._active.subtitle if self._active else self.empty_subtitle
+
+    @property
+    def rates(self) -> dict[int, tuple[float | None, float | None]]:
+        return self._active.rates if self._active else {}
+
+    @property
+    def error_gain(self) -> dict[int, int]:
+        return self._active.error_gain if self._active else {}
+
+    @property
+    def _last_full(self) -> float:
+        return self._active.last_full if self._active else 0.0
+
+    @_last_full.setter
+    def _last_full(self, value: float) -> None:
+        if self._active:
+            self._active.last_full = value
+
+    def _multi(self) -> bool:
+        return len(self.sections) > 1
 
     # --- theme ---
 
@@ -928,6 +1224,11 @@ class SwitchPanelWindow(QWidget):
         self.logo.setPixmap(glyphs.pixmap("switch", BLUE, 34))
         self.button.setIcon(glyphs.icon("run", "#ffffff", 13))
         self._search_icon.setIcon(glyphs.icon("search", c["muted"], 14))
+        self.port_chip.setIcon(glyphs.icon("close", "#ffffff", 12))
+        self.config_button.setIcon(glyphs.icon("terminal", c["ink"], 14))
+        for section in self.sections.values():
+            section.remove.setIcon(glyphs.icon("close", c["muted"], 14))
+            section.full_config.setIcon(glyphs.icon("terminal", c["ink"], 14))
         self._toggle_reveal(reveal=self.community.echoMode() == QLineEdit.EchoMode.Normal)
         self.setStyleSheet(f"""
             QWidget#switchWindow {{ background: {c['bg']}; }}
@@ -937,6 +1238,8 @@ class SwitchPanelWindow(QWidget):
                 border-radius: 12px; }}
             QFrame#card QLabel {{ background: transparent; border: none; }}
             QFrame#card QLabel#muted {{ color: {c['muted']}; }}
+            QFrame#card QLabel#configText {{ background: {c['bg']}; border: 1px solid {c['border']};
+                border-radius: 8px; padding: 10px 14px; }}
             QLabel#switchBrand {{ font-size: 22px; font-weight: 700; }}
             QLabel#panelTitle {{ font-size: 18px; font-weight: 700; }}
             QLabel#statCount {{ font-size: 20px; font-weight: 700; }}
@@ -949,6 +1252,16 @@ class SwitchPanelWindow(QWidget):
                 border-radius: 7px; font-size: 14px; font-weight: 600; padding: 8px 18px; }}
             QToolButton#runButton:hover {{ background: #006ee6; }}
             QToolButton#runButton:disabled {{ background: {c['border']}; color: {c['muted']}; }}
+            QToolButton#ghostButton {{ background: transparent; border: 1px solid {c['border']};
+                border-radius: 7px; padding: 5px 12px; font-weight: 600; }}
+            QToolButton#ghostButton:hover {{ background: {c['fill']}; }}
+            QToolButton#ghostButton:checked {{ background: {c['fill']}; border-color: {BLUE}; }}
+            QToolButton#portChip {{ background: {BLUE}; color: #ffffff; border: none;
+                border-radius: 13px; padding: 4px 12px; font-weight: 600; }}
+            QToolButton#portChip:hover {{ background: #006ee6; }}
+            QToolButton#removeButton {{ background: transparent; border: none; border-radius: 6px;
+                padding: 4px; }}
+            QToolButton#removeButton:hover {{ background: {c['fill']}; }}
             QScrollArea#pageScroll, QWidget#switchContent,
             QScrollArea#panelScroll,
             QScrollArea#panelScroll > QWidget {{
@@ -964,9 +1277,9 @@ class SwitchPanelWindow(QWidget):
             if chart is not None:
                 chart.colors = c
                 chart.update()
-        if self.info is not None:
-            self._fill_legend(set(self.panel.kinds.values()))
-            if self.panel.current is not None:
+        if self.sections:
+            self._fill_legend(self._all_kinds())
+            if self.panel is not None and self.panel.current is not None:
                 self._show_port(self.panel.current)
 
     def _toggle_reveal(self, checked: bool = False, reveal: bool | None = None) -> None:
@@ -976,6 +1289,9 @@ class SwitchPanelWindow(QWidget):
                                    else QLineEdit.EchoMode.Password)
         colors = getattr(self, "_colors", theme_colors(False))
         self.reveal.setIcon(glyphs.icon("eyeoff" if reveal else "eye", colors["muted"], 16))
+
+    def _all_kinds(self) -> set[str]:
+        return {kind for section in self.sections.values() for kind in section.panel.kinds.values()}
 
     def _fill_legend(self, kinds: set[str]) -> None:
         while self._legend.count():
@@ -1036,36 +1352,153 @@ class SwitchPanelWindow(QWidget):
             return typed
         return [known] + [name for name in typed if name != known]
 
+    # --- the switches shown ---
+
+    def _add_section(self, ip: str) -> SwitchSection:
+        section = SwitchSection(ip)
+        section.remove.setIcon(glyphs.icon("close", self._colors["muted"], 14))
+        section.panel.describe = self._tooltip
+        section.panel.selected.connect(lambda port, s=section: self._select(s, port))
+        section.panel.reclicked.connect(lambda port, s=section: self._toggle_port_filter(s, port))
+        section.remove_requested.connect(self.remove_switch)
+        section.config_requested.connect(self.show_full_config)
+        section.full_config.setIcon(glyphs.icon("terminal", self._colors["ink"], 14))
+        section.scroll.installEventFilter(self)  # refit the ports when its width changes
+        self.sections[ip] = section
+        self._sections_box.addWidget(section)
+        if self._active is None:
+            self._active = section
+        self._after_sections_changed()
+        return section
+
+    def remove_switch(self, ip: str) -> None:
+        """Take `ip` off the panel and out of the Switches field."""
+        section = self.sections.pop(ip, None)
+        if section is None:
+            return
+        self._stop_threads(section)
+        section.scroll.removeEventFilter(self)
+        self._sections_box.removeWidget(section)
+        section.hide()
+        section.deleteLater()
+        if self._graph_ip == ip:
+            self._reset_graph()
+        if self._active is section:
+            self._active = next(iter(self.sections.values()), None)
+            self._clear_details("Click a port to see its details.")
+        if self.mac_proxy.port is not None and self.mac_proxy.port[0] == ip:
+            self.show_all_macs()
+        self._after_sections_changed()
+        self._fill_macs()
+        self._update_counts()
+        self._fill_legend(self._all_kinds())
+        self._update_status()
+        if not self.sections:
+            self._poll_timer.stop()
+
+    def _after_sections_changed(self) -> None:
+        empty = not self.sections
+        self.empty_title.setVisible(empty)
+        self.empty_subtitle.setVisible(empty)
+        self.mac_view.setColumnHidden(SWITCH_COLUMN, not self._multi())
+        if len(self.sections) == 1:
+            self.setWindowTitle(f"Switch Panel — {next(iter(self.sections))}")
+        elif self.sections:
+            self.setWindowTitle(f"Switch Panel — {len(self.sections)} switches")
+        else:
+            self.setWindowTitle("Switch Panel")
+
+    def _stop_threads(self, section: SwitchSection) -> None:
+        for name in ("thread", "poll_thread"):
+            thread = getattr(section, name)
+            if thread is not None:
+                thread.done.disconnect()
+                retire(thread)
+                setattr(section, name, None)
+
+    def show_full_config(self, ip: str) -> ConfigDialog | None:
+        """The whole switch's config in a window of its own."""
+        section = self.sections.get(ip)
+        if section is None or section.info is None:
+            return None
+        name = section.name
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name.split(".")[0] if name != ip else ip)
+        dialog = ConfigDialog(name, switch_ports.switch_config(section.info),
+                              f"{safe}-config.txt", self)
+        dialog.show()
+        return dialog
+
     # --- loading ---
 
     def start(self) -> None:
-        if self._thread is not None:
+        """Add the switches typed under the ones shown and read them (one
+        already shown is read again); with nothing typed, read them all again."""
+        hosts = parse_hosts(self.host.text())
+        if not hosts and not self.sections:
+            self.status.setText("✗ Type a switch's IP address.")
             return
-        ip = self.host.text().strip()
-        try:
-            if ipaddress.ip_address(ip).version != 4:
-                raise ValueError
-        except ValueError:
-            self.status.setText(f"✗ \"{ip}\" is not an IPv4 address.")
-            return
+        for ip in hosts:
+            try:
+                if ipaddress.ip_address(ip).version != 4:
+                    raise ValueError
+            except ValueError:
+                self.status.setText(f"✗ \"{ip}\" is not an IPv4 address.")
+                return
         communities = snmp.parse_communities(self.community.text())
         if not communities:
             self.status.setText("✗ Type an SNMP community.")
             return
         self._communities = communities
-        if self.info is not None and self.info.ip != ip:  # another switch: start afresh
-            self._counters.clear()
-            self.rates.clear()
-            self._error_counts.clear()
-            self._error_until.clear()
-            self.error_gain.clear()
-            self._reset_graph()
-        self.setWindowTitle(f"Switch Panel — {ip}")
-        self.status.setText(f"Reading the ports of {ip} over SNMP…")
-        self.button.setEnabled(False)
-        self._thread = track(SwitchPanelThread(ip, self._communities_for(ip, communities)))
-        self._thread.done.connect(self.show_info)
-        self._thread.start()
+        self.host.clear()  # ready for the next one
+        added = None
+        for ip in hosts or list(self.sections):
+            section = self.sections.get(ip)
+            if section is None:
+                section = added = self._add_section(ip)
+            self._read(section)
+        self._update_status()
+        if added is not None:  # show the new panel, at the bottom
+            QTimer.singleShot(0, lambda: self._reveal(added))
+
+    def _reveal(self, section: SwitchSection) -> None:
+        try:
+            if section.ip in self.sections:
+                self._page.ensureWidgetVisible(section, 0, 40)
+        except RuntimeError:  # the window closed meanwhile
+            pass
+
+    def _read(self, section: SwitchSection) -> None:
+        """Read (again) all of one switch's ports, MACs and neighbours."""
+        if section.thread is not None:
+            return
+        thread = track(SwitchPanelThread(section.ip,
+                                         self._communities_for(section.ip, self._communities)))
+        thread.done.connect(self._read_done)
+        section.thread = thread
+        thread.start()
+        self._update_busy()
+
+    def _read_done(self, info: SwitchInfo) -> None:
+        if info.ip in self.sections:  # not removed meanwhile
+            self.show_info(info)
+
+    def _update_busy(self) -> None:
+        self.button.setEnabled(not any(s.thread is not None for s in self.sections.values()))
+
+    def _update_status(self) -> None:
+        lines = []
+        for section in self.sections.values():
+            prefix = f"{section.name}: " if self._multi() else ""
+            if section.error:
+                lines.append(f"✗ {section.ip}: {section.error}.")
+            elif section.info is not None:
+                info = section.info
+                version = "v2c" if info.version == switch_ports.VERSION_2C else "v1"
+                lines.append(f"{prefix}{len(info.ports)} ports / SNMP{version} / "
+                             f"{len(info.mac_table)} MACs learned")
+            elif section.thread is not None:
+                lines.append(f"Reading the ports of {section.ip} over SNMP…")
+        self.status.setText("\n".join(lines))
 
     def _keep_scroll(self) -> Callable[[], None]:
         """Note where the page and the MAC table are scrolled; the returned
@@ -1090,79 +1523,95 @@ class SwitchPanelWindow(QWidget):
             QTimer.singleShot(0, restore)  # again once the layout has settled
 
     def _show_info(self, info: SwitchInfo) -> None:
-        self._thread = None
-        self.button.setEnabled(True)
+        section = self.sections.get(info.ip) or self._add_section(info.ip)
+        section.thread = None
+        self._update_busy()
         if info.error and not info.ports:
-            self.status.setText(f"✗ {info.ip}: {info.error}.")
+            section.error = info.error
+            if section.info is None:
+                section.subtitle.setText(f"{info.ip} · ✗ {info.error}")
+            self._update_status()
             return
-        self.info = info
+        section.error = ""
+        section.info = info
+        section.full_config.setEnabled(True)
         if info.community:
             self._remember(info.ip, info.community)
-        self._mark_errors(time.monotonic())
-        self.title.setText(" · ".join(part for part in (info.name, info.model) if part)
-                           or info.ip)
-        self.subtitle.setText(" · ".join(
+        self._mark_errors(section, time.monotonic())
+        section.title.setText(" · ".join(part for part in (info.name, info.model) if part)
+                              or info.ip)
+        section.subtitle.setText(" · ".join(
             [info.ip, "Front panel"] + ([f"Serial {info.serial}"] if info.serial else [])))
-        counts = {state: 0 for state in STATE_LABELS}
-        for port in info.ports:
-            counts[port.state] += 1
-        for state, card in self.stats.items():
-            card.count.setText(str(counts[state]))
-        kinds = {port.if_index: kind for port in info.ports
+        kinds = {port.if_index: kind for port in info.ports + info.lags
                  if (kind := device_kind(port, self._vendor_lookup))}
-        self.panel.set_available_width(self._scroll.width())
-        self.panel.set_ports(info, kinds)
-        self._fill_legend(set(kinds.values()))
-        self._fit_scroll()
-        version = "v2c" if info.version == switch_ports.VERSION_2C else "v1"
-        self.status.setText(
-            f"{len(info.ports)} ports / SNMP{version} / {len(info.mac_table)} MACs learned")
-        self._fill_macs(info)
-        if self.panel.current is not None:
-            self._show_port(self.panel.current)
-        else:
-            self._clear_details("Click a port to see its details.")
-        self._last_full = time.monotonic()
+        section.panel.set_available_width(section.scroll.width())
+        section.panel.set_ports(info, kinds)
+        section.fit_scroll()
+        self._update_counts()
+        self._fill_legend(self._all_kinds())
+        self._update_status()
+        self._fill_macs()
+        if section is self._active:
+            if section.panel.current is not None:
+                self._show_port(section.panel.current)
+            else:
+                self._clear_details("Click a port to see its details.")
+        section.last_full = time.monotonic()
         self.graph_card.setVisible(True)  # stays from now on: no jump when a port is picked
         self._restart_live()
+
+    def _update_counts(self) -> None:
+        """The cards over the panels: every switch's ports together."""
+        counts = {state: 0 for state in STATE_LABELS}
+        for section in self.sections.values():
+            for port in section.info.ports if section.info else []:
+                counts[port.state] += 1
+        for state, card in self.stats.items():
+            card.count.setText(str(counts[state]))
 
     # --- live refresh ---
 
     def _restart_live(self) -> None:
-        if self.info is not None:
+        if any(s.info is not None for s in self.sections.values()) and not self._poll_timer.isActive():
             self._poll_timer.start(POLL_SECONDS * 1000)
 
     def _poll(self) -> None:
-        """One quick poll, or the full re-read once a minute; never two at once."""
-        if self.info is None or self._thread is not None or self._poll_thread is not None:
-            return
-        if time.monotonic() - self._last_full >= FULL_REFRESH_SECONDS:
-            self.start()
-            return
-        self._poll_thread = track(StatusPollThread(self.info.ip, self.info.community,
-                                                   self.info.version))
-        self._poll_thread.done.connect(self.apply_status)
-        self._poll_thread.start()
+        """Per switch, one quick poll, or the full re-read once a minute;
+        never two at once for the same switch."""
+        for section in list(self.sections.values()):
+            if section.info is None or section.thread is not None or section.poll_thread is not None:
+                continue
+            if time.monotonic() - section.last_full >= FULL_REFRESH_SECONDS:
+                self._read(section)
+                continue
+            thread = track(StatusPollThread(section.ip, section.info.community, section.info.version))
+            thread.done.connect(self.apply_status)
+            section.poll_thread = thread
+            thread.start()
 
-    def apply_status(self, statuses: dict) -> None:
+    def apply_status(self, *args) -> None:
+        """apply_status(ip, statuses), or apply_status(statuses) for the
+        active switch."""
+        ip, statuses = args if len(args) == 2 else (None, args[0])
+        section = self.sections.get(ip) if ip is not None else self._active
+        if section is None:
+            return
         restore = self._keep_scroll()
         try:
-            self._apply_status(statuses)
+            self._apply_status(section, statuses)
         finally:
             restore()
             QTimer.singleShot(0, restore)
 
-    def _apply_status(self, statuses: dict) -> None:
+    def _apply_status(self, section: SwitchSection, statuses: dict) -> None:
         """Fold a quick poll into the panel: link changes recolour their
         ports, and the counters give each port's traffic rate."""
-        self._poll_thread = None
-        if self.info is None:
-            return
-        if not statuses:
+        section.poll_thread = None
+        if section.info is None or not statuses:
             return
         now = time.monotonic()
         changed = False
-        for port in self.info.ports:
+        for port in section.info.ports + section.info.lags:
             status = statuses.get(port.if_index)
             if status is None:
                 continue
@@ -1170,115 +1619,154 @@ class SwitchPanelWindow(QWidget):
                 port.admin_up, port.oper_up = status.admin_up, status.oper_up
                 port.changed_ago = 0.0
                 changed = True
-            before = self._counters.get(port.if_index)
+            before = section.counters.get(port.if_index)
             if before is not None:
                 seconds = now - before[0]
                 rate_in = switch_ports.traffic_rate(before[1], status.in_octets, seconds)
                 rate_out = switch_ports.traffic_rate(before[2], status.out_octets, seconds)
-                self.rates[port.if_index] = (rate_in, rate_out)
-            self._counters[port.if_index] = (now, status.in_octets, status.out_octets)
-            errors_before = self._error_counts.get(port.if_index)
+                section.rates[port.if_index] = (rate_in, rate_out)
+            section.counters[port.if_index] = (now, status.in_octets, status.out_octets)
+            errors_before = section.error_counts.get(port.if_index)
             errors_now = (status.in_errors, status.out_errors)
             if errors_before is not None:
                 gained = sum(after - before for before, after in zip(errors_before, errors_now)
                              if before is not None and after is not None and after > before)
                 if gained:
-                    self._error_until[port.if_index] = now + ERROR_HOLD_SECONDS
-                    self.error_gain[port.if_index] = self.error_gain.get(port.if_index, 0) + gained
-            self._error_counts[port.if_index] = errors_now
+                    section.error_until[port.if_index] = now + ERROR_HOLD_SECONDS
+                    section.error_gain[port.if_index] = section.error_gain.get(port.if_index, 0) + gained
+            section.error_counts[port.if_index] = errors_now
             if status.in_errors is not None:
                 port.in_errors = status.in_errors
             if status.out_errors is not None:
                 port.out_errors = status.out_errors
-        if self._mark_errors(now):
+        if self._mark_errors(section, now):
             changed = True
         if changed:
-            counts = {state: 0 for state in STATE_LABELS}
-            for port in self.info.ports:
-                counts[port.state] += 1
-            for state, card in self.stats.items():
-                card.count.setText(str(counts[state]))
-            self.panel.kinds = {port.if_index: kind for port in self.info.ports
-                                if (kind := device_kind(port, self._vendor_lookup))}
-        self.panel.update()
-        if self.panel.current is not None:
-            self._show_port(self.panel.current)
+            self._update_counts()
+            section.panel.kinds = {port.if_index: kind for port in section.info.ports + section.info.lags
+                                   if (kind := device_kind(port, self._vendor_lookup))}
+        section.panel.update()
+        if section is self._active and section.panel.current is not None:
+            self._show_port(section.panel.current)
 
-    def _mark_errors(self, now: float) -> bool:
+    def _mark_errors(self, section: SwitchSection, now: float) -> bool:
         """Red for the ports whose errors went up in the last
         ERROR_HOLD_SECONDS; True when any port turned red or back."""
         changed = False
-        for port in self.info.ports if self.info else []:
-            rising = self._error_until.get(port.if_index, 0) > now
+        for port in section.info.ports + section.info.lags if section.info else []:
+            rising = section.error_until.get(port.if_index, 0) > now
             if not rising:
-                self.error_gain.pop(port.if_index, None)
+                section.error_gain.pop(port.if_index, None)
             if rising != port.errors_rising:
                 port.errors_rising = rising
                 changed = True
         return changed
 
-    def _fit_scroll(self) -> None:
-        """The panel's full height, plus room for the side scroll bar when
-        it's wider than its card; the page scrolls for a tall stack."""
-        size = self.panel.sizeHint()
-        bar = self._scroll.horizontalScrollBar().sizeHint().height()
-        wide = size.width() > self._scroll.viewport().width() + 2
-        self._scroll.setFixedHeight(min(size.height() + (bar if wide else 0) + 2, 1200))
-
     def eventFilter(self, obj, event) -> bool:
-        # The panel's card changes width with the window, and also when the
+        # A panel's card changes width with the window, and also when the
         # page's own scroll bar comes or goes: refit the ports either way.
-        if obj is self._scroll and event.type() == QEvent.Type.Resize and self.info is not None:
-            self.panel.set_available_width(self._scroll.width())
-            self._fit_scroll()
+        if event.type() == QEvent.Type.Resize:
+            for section in self.sections.values():
+                if obj is section.scroll and section.info is not None:
+                    section.panel.set_available_width(section.scroll.width())
+                    section.fit_scroll()
         return False
 
     # --- MAC table ---
 
-    def _fill_macs(self, info: SwitchInfo) -> None:
+    def _fill_macs(self) -> None:
         self.mac_view.setSortingEnabled(False)
         self.mac_model.removeRows(0, self.mac_model.rowCount())
-        aliases = {port.if_index: port.alias for port in info.ports}
-        order = {port.if_index: n for n, port in enumerate(info.ports)}
         mono = fonts.mono(QFont(self.mac_view.font()))
-        for entry in info.mac_table:
-            cells = [entry.port, "" if entry.vlan is None else str(entry.vlan), entry.mac,
-                     self._device_lookup(entry.mac) or "—", self._vendor_lookup(entry.mac) or "—",
-                     aliases.get(entry.if_index, "")]
-            items = [QStandardItem(text) for text in cells]
-            items[0].setData((order.get(entry.if_index, len(order)), entry.if_index),
-                             Qt.ItemDataRole.UserRole)
-            items[1].setData(entry.vlan if entry.vlan is not None else -1, Qt.ItemDataRole.UserRole)
-            items[0].setData(entry.if_index, Qt.ItemDataRole.UserRole + 1)
-            for item in items[:3]:
-                item.setFont(mono)
-            self.mac_model.appendRow(items)
+        for switch_order, section in enumerate(self.sections.values()):
+            info = section.info
+            if info is None:
+                continue
+            aliases = {port.if_index: port.alias for port in info.ports + info.lags}
+            order = {port.if_index: n for n, port in enumerate(info.ports + info.lags)}
+            for entry in info.mac_table:
+                port_order = (order.get(entry.if_index, len(order)), entry.if_index)
+                cells = [section.name, entry.port, "" if entry.vlan is None else str(entry.vlan),
+                         entry.mac, self._device_lookup(entry.mac) or "—",
+                         self._vendor_lookup(entry.mac) or "—", aliases.get(entry.if_index, "")]
+                items = [QStandardItem(text) for text in cells]
+                items[SWITCH_COLUMN].setData((switch_order, *port_order), Qt.ItemDataRole.UserRole)
+                items[SWITCH_COLUMN].setData(section.ip, Qt.ItemDataRole.UserRole + 1)
+                items[PORT_COLUMN].setData((*port_order, switch_order), Qt.ItemDataRole.UserRole)
+                items[PORT_COLUMN].setData(entry.if_index, Qt.ItemDataRole.UserRole + 1)
+                items[2].setData(entry.vlan if entry.vlan is not None else -1, Qt.ItemDataRole.UserRole)
+                for item in items[1:4]:
+                    item.setFont(mono)
+                self.mac_model.appendRow(items)
         self.mac_view.setSortingEnabled(True)
         self._filter_macs(self.mac_search.text())
 
-    def _filter_macs(self, text: str) -> None:
-        self.mac_proxy.set_text(text)
+    def _filter_macs(self, text: str | None = None) -> None:
+        if text is not None:
+            self.mac_proxy.set_text(text)
         shown, total = self.mac_proxy.rowCount(), self.mac_model.rowCount()
         self.mac_count.setText(str(total) if shown == total else f"{shown} / {total}")
         self.mac_count.setToolTip(f"{shown} of {total} MACs shown")
 
+    def _filter_port(self, section: SwitchSection, port: PortInfo) -> None:
+        """The MAC table shows `port`'s MACs only."""
+        name = f"{section.name} {port.name}" if self._multi() else port.name
+        self.port_chip.setText(f"Port {name}")
+        self.port_chip.setVisible(True)
+        self.mac_proxy.set_port((section.ip, port.if_index))
+        self._filter_macs()
+
+    def _toggle_port_filter(self, section: SwitchSection, port: PortInfo) -> None:
+        """The selected port clicked again: every MAC, or its own again."""
+        if self.mac_proxy.port == (section.ip, port.if_index):
+            self.show_all_macs()
+        else:
+            self._filter_port(section, port)
+
+    def show_all_macs(self) -> None:
+        """Every port's MACs again (the chip's ×)."""
+        self.port_chip.setVisible(False)
+        self.mac_proxy.set_port(None)
+        self._filter_macs()
+
     def _mac_clicked(self, index: QModelIndex) -> None:
         """Show the port the clicked MAC was learned on."""
-        if_index = self.mac_proxy.index(index.row(), 0).data(Qt.ItemDataRole.UserRole + 1)
-        port = next((p for p in self.info.ports if p.if_index == if_index), None) if self.info else None
+        ip = self.mac_proxy.index(index.row(), SWITCH_COLUMN).data(Qt.ItemDataRole.UserRole + 1)
+        if_index = self.mac_proxy.index(index.row(), PORT_COLUMN).data(Qt.ItemDataRole.UserRole + 1)
+        section = self.sections.get(ip)
+        info = section.info if section else None
+        port = next((p for p in info.ports + info.lags if p.if_index == if_index), None) if info else None
         if port is not None:
-            self.panel.select(port)
+            section.panel.select(port)
 
     # --- details ---
 
+    def _select(self, section: SwitchSection, port: PortInfo) -> None:
+        """A port clicked on one of the panels: only one is selected at a time."""
+        for other in self.sections.values():
+            if other is not section and other.panel.current is not None:
+                other.panel.current = None
+                other.panel.update()
+        self._active = section
+        self._filter_port(section, port)
+        self._show_port(port)
+
     def _tooltip(self, port: PortInfo) -> str:
+        section = next((s for s in self.sections.values()
+                        if s.info and (port in s.info.ports or port in s.info.lags)),
+                       self._active)
+        error_gain = section.error_gain if section else {}
         lines = [f"{port.name} — {STATE_LABELS[port.state]}"]
         if port.err_disabled:
             lines.append(f"err-disabled: {port.err_disabled}")
-        if port.if_index in self.error_gain:
-            lines.append(f"+{self.error_gain[port.if_index]:,} errors lately")
+        if port.if_index in error_gain:
+            lines.append(f"+{error_gain[port.if_index]:,} errors lately")
         if port.alias:
             lines.append(port.alias)
+        if port.is_lag:
+            lines.append(f"Members: {', '.join(port.members) or 'none on the panel'}")
+        elif port.lag:
+            lines.append(f"Member of {port.lag}")
         if port.neighbor:
             lines.append(f"Neighbor: {port.neighbor}"
                          + (f" · {port.neighbor_ip}" if port.neighbor_ip else ""))
@@ -1287,6 +1775,8 @@ class SwitchPanelWindow(QWidget):
             lines.append(device or port.macs[0])
         elif port.macs:
             lines.append(f"{len(port.macs)} MACs")
+        if section is not None and section.panel.kinds.get(port.if_index) == "hub":
+            lines.append("Several devices: a hub or unmanaged switch")
         return "\n".join(lines)
 
     def detail_rows(self) -> dict[str, str]:
@@ -1309,9 +1799,15 @@ class SwitchPanelWindow(QWidget):
         self.port_title.setText("Port detail")
         self.port_pill.setVisible(False)
         if message:
+            self.config_button.setVisible(False)
+            self.config_box.setVisible(False)
             note = QLabel(message)
             note.setObjectName("muted")
             self.details.addWidget(note, 0, 0, 1, DETAIL_COLUMNS)
+
+    def _toggle_config(self, shown: bool) -> None:
+        self.config_button.setText("Hide config" if shown else "Show config")
+        self.config_box.setVisible(shown and not self.config_button.isHidden())
 
     def _add_row(self, label: str, value: str) -> None:
         """A field for the detail being worked out (see _show_port)."""
@@ -1337,19 +1833,48 @@ class SwitchPanelWindow(QWidget):
                                Qt.AlignmentFlag.AlignTop)
         return field
 
+    def _member_lines(self, lag: PortInfo) -> list[str]:
+        """"Gi1/0/1 · up 1 Gbps" for each member of `lag`."""
+        info = self.info
+        ports = {p.name: p for p in info.ports} if info else {}
+        lines = []
+        for name in lag.members:
+            port = ports.get(name)
+            if port is None:
+                lines.append(name)
+                continue
+            state = ("shutdown" if not port.admin_up else "up" if port.oper_up else "down")
+            speed = switch_ports.format_speed(port.speed_mbps)
+            lines.append(f"{name} · {state}" + (f" {speed}" if speed else ""))
+        return lines
+
+    def _port_label(self, port: PortInfo) -> str:
+        """"Gi1/0/2", or "HQ-SW1 Gi1/0/2" when more than one switch is shown."""
+        return f"{self._active.name} {port.name}" if self._multi() and self._active else port.name
+
     def _show_port(self, port: PortInfo) -> None:
         """Show `port`'s detail. Called again on every poll: when nothing
         it shows has changed, the grid is left alone (rebuilding it would
         shrink the page for a moment and scroll it back up)."""
-        if port.if_index != self._graph_port:
+        ip = self._active.ip if self._active else None
+        if (ip, port.if_index) != (self._graph_ip, self._graph_port):
             self._follow_in_graph(port)
+        config = switch_ports.port_config(port)
+        if self.config_text.text() != config:
+            self.config_text.setText(config)
+        self.config_button.setVisible(True)
+        self.config_box.setVisible(self.config_button.isChecked())
         state = port.state
         self._rows = []
+        if self._multi():
+            self._add_row("Switch", self._active.name)
         self._add_row("Port", port.name)
         if port.trunk:
-            self._add_row("VLAN", "trunk" + (f" (native {port.vlan})" if port.vlan else ""))
+            native = port.native_vlan or port.vlan
+            self._add_row("VLAN", "trunk" + (f" (native {native})" if native else ""))
         elif port.vlan:
-            self._add_row("VLAN", str(port.vlan))
+            self._add_row("VLAN", str(port.vlan)
+                          + (f" · voice {port.voice_vlan}" if port.voice_vlan else ""))
         self._add_row("Port description", port.alias or "—")
         link = "up" if port.oper_up else "down"
         if not port.admin_up:
@@ -1357,6 +1882,9 @@ class SwitchPanelWindow(QWidget):
         speed = " ".join(part for part in (switch_ports.format_speed(port.speed_mbps),
                                            f"{port.duplex} duplex" if port.duplex else "") if part)
         self._add_row("Link", f"{link} · {speed}" if speed else link)
+        if port.is_lag:
+            self._add_row(f"Members ({len(port.members)})",
+                          "\n".join(self._member_lines(port)) or "none on the panel")
         if port.lag:
             self._add_row("Port-channel", port.lag)
         if port.neighbor:
@@ -1379,6 +1907,8 @@ class SwitchPanelWindow(QWidget):
                           "\n".join(lines))
         elif port.oper_up:
             self._add_row("MAC", "none learned")
+        if self.panel.kinds.get(port.if_index) == "hub":
+            self._add_row("Behind it", f"hub / unmanaged switch\n({len(port.macs)} devices)")
         if port.changed_ago is not None:
             self._add_row("Last change", f"{switch_ports.format_ago(port.changed_ago)} "
                                          f"link {'up' if port.oper_up else 'down'}")
@@ -1393,12 +1923,12 @@ class SwitchPanelWindow(QWidget):
         if port.oper_up and (rate_in is not None or rate_out is not None):
             self._add_row("Traffic", f"in {switch_ports.format_rate(rate_in) or '—'}"
                                      f" · out {switch_ports.format_rate(rate_out) or '—'}")
-        shown = (port.if_index, port.name, state, tuple(self._rows))
+        shown = (ip, port.if_index, port.name, state, tuple(self._rows))
         if shown == self._shown:
             return
         rows, self._rows = self._rows, None
-        if (self._shown is not None and self._shown[:3] == shown[:3]
-                and [label for label, _ in self._shown[3]] == [label for label, _ in rows]):
+        if (self._shown is not None and self._shown[:4] == shown[:4]
+                and [label for label, _ in self._shown[4]] == [label for label, _ in rows]):
             # The same fields (a new traffic rate, say): change the text only.
             for index, (_, value) in enumerate(rows):
                 cell = self.details.itemAt(index).widget()
@@ -1407,7 +1937,7 @@ class SwitchPanelWindow(QWidget):
             return
         self._clear_details("")
         self._shown = shown
-        self.port_title.setText(f"Port detail — {port.name}")
+        self.port_title.setText(f"Port detail — {self._port_label(port)}")
         self.port_pill.setText(STATE_LABELS[state])
         self.port_pill.setStyleSheet(
             f"background: {STATE_COLORS[state]}; color: #ffffff; border-radius: 8px;"
@@ -1419,8 +1949,9 @@ class SwitchPanelWindow(QWidget):
     # --- live traffic graph ---
 
     def _reset_graph(self) -> None:
-        """No port graphed (another switch read): empty charts, a hint."""
+        """No port graphed (its switch taken off): empty charts, a hint."""
         self._graph_timer.stop()
+        self._graph_ip = None
         self._graph_port = None
         self._graph_last = None
         self.graph_in.clear()
@@ -1432,11 +1963,12 @@ class SwitchPanelWindow(QWidget):
 
     def _follow_in_graph(self, port: PortInfo) -> None:
         """Graph this port from now on: a fresh history, sampled at once."""
+        self._graph_ip = self._active.ip if self._active else None
         self._graph_port = port.if_index
         self._graph_last = None
         self.graph_in.clear()
         self.graph_out.clear()
-        self.graph_title.setText(f"Live traffic — {port.name}")
+        self.graph_title.setText(f"Live traffic — {self._port_label(port)}")
         self.graph_card.setVisible(True)
         for chart in (self.chart_in, self.chart_out):
             chart.placeholder = "collecting…"
@@ -1446,12 +1978,19 @@ class SwitchPanelWindow(QWidget):
             self._sample_graph()
 
     def _sample_graph(self) -> None:
-        if self.info is None or self._graph_port is None or self._graph_thread is not None:
+        section = self.sections.get(self._graph_ip) if self._graph_ip else None
+        if section is None or section.info is None or self._graph_port is None \
+                or self._graph_thread is not None:
             return
         self._graph_thread = track(CounterPollThread(
-            self.info.ip, self.info.community, self.info.version, self._graph_port))
-        self._graph_thread.done.connect(self.add_graph_sample)
+            section.ip, section.info.community, section.info.version, self._graph_port))
+        self._graph_thread.done.connect(self._graph_done)
         self._graph_thread.start()
+
+    def _graph_done(self, ip: str, if_index: int, counters) -> None:
+        self._graph_thread = None
+        if ip == self._graph_ip:
+            self.add_graph_sample(if_index, counters)
 
     def add_graph_sample(self, if_index: int, counters) -> None:
         """One reading of the graphed port: the rate since the last one."""
@@ -1483,10 +2022,10 @@ class SwitchPanelWindow(QWidget):
     def closeEvent(self, event) -> None:
         self._poll_timer.stop()
         self._graph_timer.stop()
-        for name in ("_thread", "_poll_thread", "_graph_thread"):
-            thread = getattr(self, name)
-            if thread is not None:
-                thread.done.disconnect()
-                retire(thread)
-                setattr(self, name, None)
+        for section in self.sections.values():
+            self._stop_threads(section)
+        if self._graph_thread is not None:
+            self._graph_thread.done.disconnect()
+            retire(self._graph_thread)
+            self._graph_thread = None
         super().closeEvent(event)
