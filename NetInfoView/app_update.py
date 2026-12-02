@@ -1,7 +1,8 @@
 """Self-update from GitHub Releases.
 
 Each release (built by .github/workflows/release.yml) carries a zip of the
-macOS .app per CPU type, named ``NetInfoView-<version>-<arch>.zip``, and a
+macOS .app per CPU type, named ``NetInfoView-<version>-macos-<arch>.zip``
+(``NetInfoView-<version>-<arch>.zip`` up to 1.36: both end the same), and a
 Windows installer per CPU type, ``NetInfoView-<version>-windows-<arch>-setup.exe``
 (x64 or arm64). This module
 finds the newest release and downloads the file for this computer. Kept free

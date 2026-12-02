@@ -46,7 +46,7 @@ PLIST=dist/NetInfoView.app/Contents/Info.plist
 codesign --force --deep --sign - dist/NetInfoView.app
 
 # A zip keeps the bundle's symlinks and permissions intact for copying.
-ditto -c -k --keepParent dist/NetInfoView.app "dist/NetInfoView-$VERSION-$(uname -m).zip"
+ditto -c -k --keepParent dist/NetInfoView.app "dist/NetInfoView-$VERSION-macos-$(uname -m).zip"
 # dist/NetInfoView is PyInstaller's unbundled copy; only the .app is needed.
 rm -rf build NetInfoView.spec dist/NetInfoView
-echo "Built dist/NetInfoView.app and dist/NetInfoView-$VERSION-$(uname -m).zip"
+echo "Built dist/NetInfoView.app and dist/NetInfoView-$VERSION-macos-$(uname -m).zip"

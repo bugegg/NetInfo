@@ -46,7 +46,7 @@ are kept in the registry under
 
 ## Installing on macOS
 
-1. Download the latest `NetInfoView-<version>-arm64.zip` from the
+1. Download the latest `NetInfoView-<version>-macos-arm64.zip` from the
    [Releases](../../releases) page.
 2. Double-click the zip to unpack it. This gives you `NetInfoView.app`.
 3. Drag `NetInfoView.app` into the **Applications** folder.
@@ -94,7 +94,7 @@ To update manually instead, quit the app and replace
 
 Push a version tag. GitHub Actions runs the tests, builds the app on an Apple
 Silicon runner and Windows x64 and Arm64 runners, and publishes
-`NetInfoView-<version>-arm64.zip`, `NetInfoView-<version>-windows-x64-setup.exe`
+`NetInfoView-<version>-macos-arm64.zip`, `NetInfoView-<version>-windows-x64-setup.exe`
 and `NetInfoView-<version>-windows-arm64-setup.exe` as a release,
 which installed copies then offer to update to.
 

@@ -142,3 +142,11 @@ def test_installer_script_restores_the_old_bundle_if_the_copy_fails(tmp_path):
 
     assert (old_app / "Contents" / "v").read_text() == "old"
     assert not target.exists()
+
+
+def test_the_macos_named_zip_is_found_as_before():
+    from NetInfoView import app_update
+    suffix = app_update._asset_suffix("arm64", windows=False)
+    assert "NetInfoView-1.37-macos-arm64.zip".endswith(suffix)
+    assert "NetInfoView-1.36-arm64.zip".endswith(suffix)
+    assert not "NetInfoView-1.37-windows-arm64-setup.exe".endswith(suffix)
