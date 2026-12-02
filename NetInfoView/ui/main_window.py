@@ -986,13 +986,13 @@ class MainWindow(QMainWindow):
         return window
 
     def switch_ports(self) -> SwitchPanelWindow:
-        """The front panel of the first selected host, read over SNMP with
-        the communities from Settings; MACs behind a port are named from the
+        """The front panels of the selected hosts, read over SNMP with the
+        communities from Settings; MACs behind a port are named from the
         grid's hosts."""
         from ..ping import snmp
-        entry = next((e for e in self._selected_entries() if e.ip_address), None)
+        hosts = list(dict.fromkeys(e.ip_address for e in self._selected_entries() if e.ip_address))
         window = SwitchPanelWindow(
-            entry.ip_address if entry else "",
+            ", ".join(hosts),
             [c.decode() for c in snmp.communities()], self,
             device_lookup=self._device_for_mac,
             vendor_lookup=lambda mac: self._vendor_db.lookup(mac) or "",
@@ -1001,7 +1001,7 @@ class MainWindow(QMainWindow):
         window.show()
         window.raise_()
         window.activateWindow()
-        if entry is not None:
+        if hosts:
             window.start()
         return window
 

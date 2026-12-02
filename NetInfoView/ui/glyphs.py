@@ -54,9 +54,9 @@ _PATHS = {
     "laptop": '<rect x="4" y="4" width="16" height="11" rx="1.5"/><path d="M2 19h20l-1.5-2.5h-17z"/>',
     "wifi": '<path d="M2 8.8a15 15 0 0 1 20 0M5 12.4a10 10 0 0 1 14 0M8.5 15.9a5 5 0 0 1 7 0"/>'
             '<circle cx="12" cy="19.2" r="1.3" fill="{c}"/>',
-    # A network switch: a 1U box with two rows of ports and a status light.
-    "switch": '<rect x="2" y="7" width="20" height="10" rx="1.5"/>'
-              '<g fill="{c}" stroke="none"><rect x="5" y="9.3" width="2.2" height="1.9" rx="0.3"/><rect x="8.2" y="9.3" width="2.2" height="1.9" rx="0.3"/><rect x="11.4" y="9.3" width="2.2" height="1.9" rx="0.3"/><rect x="14.6" y="9.3" width="2.2" height="1.9" rx="0.3"/><rect x="5" y="12.8" width="2.2" height="1.9" rx="0.3"/><rect x="8.2" y="12.8" width="2.2" height="1.9" rx="0.3"/><rect x="11.4" y="12.8" width="2.2" height="1.9" rx="0.3"/><rect x="14.6" y="12.8" width="2.2" height="1.9" rx="0.3"/><circle cx="19" cy="10.2" r="0.9"/></g>',
+    # A network switch: Cisco's symbol, a box with traffic crossing both ways.
+    "switch": '<rect x="3" y="3" width="18" height="18" rx="3"/>'
+              '<path d="M7 9h9m-2-2 2 2-2 2M17 15H8m2-2-2 2 2 2"/>',
     # Storage: a stack of disks.
     "nas": '<ellipse cx="12" cy="5" rx="8" ry="3"/>'
            '<path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
@@ -78,8 +78,14 @@ _PATHS = {
                 'M9 14.7V20M15 14.7V20"/>',
     "printer": '<path d="M6 9V3h12v6"/><rect x="2.5" y="9" width="19" height="8" rx="2"/>'
                '<path d="M6 14h12v7H6z"/>',
-    "accesspoint": '<path d="M5 12.5a10 10 0 0 1 14 0M8 15.5a5.5 5.5 0 0 1 8 0"/>'
-                   '<rect x="3" y="18" width="18" height="3.5" rx="1.5"/><circle cx="12" cy="18" r="0.4"/>',
+    # A ceiling access point seen from below: a rounded puck with Wi-Fi waves.
+    "accesspoint": '<rect x="3" y="3" width="18" height="18" rx="5.5"/>'
+                   '<path d="M7.5 11a6.5 6.5 0 0 1 9 0M9.6 13.6a3.3 3.3 0 0 1 4.8 0"/>'
+                   '<circle cx="12" cy="16.4" r="1" fill="{c}" stroke="none"/>',
+    # A hub / unmanaged switch: one box fanning out to three devices.
+    "hub": '<rect x="5" y="3" width="14" height="6" rx="1.5"/><path d="M12 9v8M5 17v-4h14v4"/>'
+           '<rect x="3" y="17" width="4" height="4" rx="1"/><rect x="10" y="17" width="4" height="4" rx="1"/>'
+           '<rect x="17" y="17" width="4" height="4" rx="1"/>',
     "camera": '<rect x="2" y="7" width="14" height="10" rx="2"/><path d="m16 11 6-3v8l-6-3"/>',
     "phone": '<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M10 18h4"/>',
     "ethernet": '<rect x="3" y="7" width="18" height="12" rx="2"/><path d="M8 7V4h8v3M7 12v3M10 12v3M14 12v3M17 12v3"/>',
