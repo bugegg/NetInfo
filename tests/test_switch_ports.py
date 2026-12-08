@@ -1037,6 +1037,8 @@ def _with_port_channel(agent):
     for member in (11, 12):
         mib[sp.IF_STACK_STATUS + (200, member)] = _i(1)
     mib[sp.BASE_PORT_IF_INDEX + (200,)] = _i(200)
+    mib[sp.IF_NAME + (201,)] = _s("Po2")  # no members: not drawn
+    mib[sp.IF_TYPE + (201,)] = _i(161)
     mib[sp.DOT1Q_FDB_PORT + (30, *bytes.fromhex("aabbccddeeff"))] = _i(200)
 
 
@@ -1082,3 +1084,23 @@ def test_port_channel_box_shows_and_highlights_its_members(qapp, agent, monkeypa
     w.apply_status({200: sp.PortStatus(True, False)})
     assert po.oper_up is False
     w.close()
+
+
+def test_port_channel_members_from_traffic_counters(agent):
+    # Ruijie Reyee: no ifStackTable or LAG-MIB; the LAG counts its members' sum.
+    mib = agent["mib"]
+    mib[sp.IF_DESCR + (1000,)] = mib[sp.IF_NAME + (1000,)] = _s("AggregatePort1")
+    mib[sp.IF_TYPE + (1000,)] = _i(161)
+    mib[sp.IF_OPER + (1000,)] = _i(1)
+    traffic = {11: (5_000_000, 7_000_000), 12: (3_000_000, 1_000_000), 49: (900_000, 400_000)}
+    for index, (octets_in, octets_out) in traffic.items():
+        mib[sp.IF_OPER + (index,)] = _i(1)
+        mib[sp.IF_HC_IN_OCTETS + (index,)] = _i(octets_in, COUNTER)
+        mib[sp.IF_HC_OUT_OCTETS + (index,)] = _i(octets_out, COUNTER)
+    mib[sp.IF_HC_IN_OCTETS + (1000,)] = _i(8_000_100, COUNTER)  # read a moment later
+    mib[sp.IF_HC_OUT_OCTETS + (1000,)] = _i(8_000_000, COUNTER)
+    info = _fetch(agent)
+    ports = {p.name: p for p in info.ports}
+    assert ports["Gi1/0/11"].lag == ports["Gi1/0/12"].lag == "AggregatePort1"
+    assert ports["Te1/1/1"].lag == ""
+    assert [(lag.name, lag.members) for lag in info.lags] == [("AggregatePort1", ["Gi1/0/11", "Gi1/0/12"])]

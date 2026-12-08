@@ -575,6 +575,10 @@ class Tables:
     lldp_rem_man_addr: Rows = field(default_factory=dict)
     lag_attached: Rows = field(default_factory=dict)
     if_stack: Rows = field(default_factory=dict)
+    #: Octets in / out of the up ports and LAGs, read only when the switch
+    #: has neither table above (Ruijie Reyee): to tell a LAG's members.
+    in_octets: Rows = field(default_factory=dict)
+    out_octets: Rows = field(default_factory=dict)
     uptime_ticks: int = 0
 
 
@@ -648,6 +652,14 @@ def read_tables(session: Session) -> Tables:
     lag_indexes = {index[0] for index in t.if_descr.keys() | t.if_name.keys()
                    if index and _is_lag(t, index[0])}
     t.if_alias = session.get_many(IF_ALIAS, sorted({p.if_index for p in build_ports(t)} | lag_indexes))
+    if not t.if_stack and not t.lag_attached:
+        up = [index[0] for index, cell in t.if_oper.items() if index and _int(cell) == 1]
+        if any(index in lag_indexes for index in up):
+            for in_oid, out_oid in ((IF_HC_IN_OCTETS, IF_HC_OUT_OCTETS), (IF_IN_OCTETS, IF_OUT_OCTETS)):
+                t.in_octets = session.get_many(in_oid, sorted(up))
+                t.out_octets = session.get_many(out_oid, sorted(up))
+                if t.in_octets and t.out_octets:
+                    break
     object_id = session.get(SYS_OBJECT_ID)
     cisco = bool(object_id) and snmp_arp.decode_oid(object_id[1])[:7] == (1, 3, 6, 1, 4, 1, 9)
     if cisco:
@@ -819,6 +831,47 @@ def _add_lags(t: Tables, ports: dict[int, PortInfo]) -> None:
                 and aggregate and aggregate != index[0]):
             ports[index[0]].lag = _lag_name(t, aggregate)
             ports[index[0]].lag_index = aggregate
+    if not t.if_stack and not t.lag_attached:
+        _add_lags_from_counters(t, ports)
+
+
+def _add_lags_from_counters(t: Tables, ports: dict[int, PortInfo]) -> None:
+    """A switch that tells no LAG's members (Ruijie Reyee: no ifStackTable,
+    no LAG-MIB) still counts a LAG's traffic as the sum of its members'.
+    Members learn no MAC of their own (the LAG does), so: the up ports
+    without MACs whose octets in and out add up to a LAG's, when only one
+    set of them does."""
+    def octets(if_index: int) -> tuple[int, int]:
+        return _int(t.in_octets.get((if_index,))), _int(t.out_octets.get((if_index,)))
+
+    candidates = sorted(
+        (port for port in ports.values()
+         if port.oper_up and not port.macs and not port.lag and all(octets(port.if_index))),
+        key=lambda port: octets(port.if_index), reverse=True)
+    lags = [(index, octets(index)) for (index,) in t.in_octets
+            if index not in ports and _is_lag(t, index) and all(octets(index))]
+    for lag_index, (lag_in, lag_out) in sorted(lags):
+        slack_in = lag_in // 1000 + 65536
+        slack_out = lag_out // 1000 + 65536
+        found: list[list[PortInfo]] = []
+
+        def search(start: int, chosen: list[PortInfo], got_in: int, got_out: int) -> None:
+            if len(found) > 1:
+                return
+            if chosen and abs(got_in - lag_in) <= slack_in and abs(got_out - lag_out) <= slack_out:
+                found.append(list(chosen))
+            for i in range(start, len(candidates)):
+                port_in, port_out = octets(candidates[i].if_index)
+                if got_in + port_in <= lag_in + slack_in and got_out + port_out <= lag_out + slack_out:
+                    search(i + 1, chosen + [candidates[i]], got_in + port_in, got_out + port_out)
+
+        search(0, [], 0, 0)
+        if len(found) != 1:
+            continue
+        for port in found[0]:
+            port.lag = _lag_name(t, lag_index)
+            port.lag_index = lag_index
+        candidates = [port for port in candidates if not port.lag]
 
 
 def _add_neighbors(t: Tables, ports: dict[int, PortInfo], bridge_to_if: dict[int, int]) -> None:
@@ -1039,8 +1092,11 @@ def fetch(ip: str, communities: list[str], timeout: float = DEFAULT_TIMEOUT,
         info.ports = build_ports(tables)
         split_uplinks_by_model(info.ports, info.model)
         info.ports.sort(key=lambda p: (p.member, p.uplink_group, p.number, p.if_index))
-        info.lags = build_lags(tables, info.ports)
-        info.mac_table = build_mac_table(tables, info.ports + info.lags)
+        lags = build_lags(tables, info.ports)
+        # Only the Port-channels with members on the panel are drawn; the
+        # MAC table still names the others' MACs.
+        info.lags = [lag for lag in lags if lag.members]
+        info.mac_table = build_mac_table(tables, info.ports + lags)
     if not info.ports:
         info.error = "The switch answered but listed no Ethernet ports"
     return info
