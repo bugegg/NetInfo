@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QSplitter,
     QStyle,
@@ -194,6 +195,7 @@ class MainWindow(QMainWindow):
 
     def _build_views(self) -> None:
         self._table = QTableView()
+        self._table.setObjectName("hostGrid")
         self._table.setModel(self._proxy)
         self._table.setSortingEnabled(True)
         self._table.setAlternatingRowColors(False)
@@ -572,9 +574,6 @@ class MainWindow(QMainWindow):
             display_group.addAction(action)
             self._display_actions[mode] = action
 
-        self._table.addAction(self.action_dark)
-        self._add_table_separator()
-        self._table.addAction(self.action_autosize)
 
         history_group = QActionGroup(self)
         for mode, title in (
@@ -600,7 +599,10 @@ class MainWindow(QMainWindow):
 
     # -- host list ---------------------------------------------------------
 
-    def _entries_from_parsed(self, parsed) -> list[HostEntry]:
+    def _entries_from_parsed(self, parsed, *, join_tab: bool = True) -> list[HostEntry]:
+        """HostEntries for parsed hosts. Hosts added while a tab is open join
+        it (`join_tab`); a loaded file's ungrouped hosts don't: it replaces
+        the whole list, so they'd all land in whatever tab was open."""
         start = self._model.rowCount()
         return [
             HostEntry(
@@ -608,7 +610,7 @@ class MainWindow(QMainWindow):
                 host=host.host,
                 port=host.port,
                 description=host.description,
-                group=host.group,
+                group=host.group or ((self._proxy.group or "") if join_tab else ""),
                 enabled=host.enabled,
                 order=start + offset + 1,
             )
@@ -646,8 +648,13 @@ class MainWindow(QMainWindow):
         if not entries:
             return False
         if dialog.replace():
-            self._clear_hosts()
+            if self._proxy.group is None:
+                self._clear_hosts()
+            else:  # a tab's Replace leaves the other tabs' hosts alone
+                self._remove_rows([row for row, entry in enumerate(self._model.entries())
+                                   if entry.group == self._proxy.group])
         self._model.add_entries(entries)
+        self._adopt_groups()
         self._show_new_hosts()
         self._push_targets()
         self._update_status_bar()
@@ -666,26 +673,37 @@ class MainWindow(QMainWindow):
             return 0, str(exc)
         if not parsed:
             return 0, "No hosts found"
-        invalid = list(dict.fromkeys(h.host for h in parsed if not hostfile.is_valid_host(h.host)))
+        invalid = hostfile.invalid_hosts_message(parsed)
         if invalid:
-            return 0, ("Not a valid IP address or host name: " + ", ".join(invalid[:5])
-                       + (" …" if len(invalid) > 5 else ""))
-        known = {(e.host.casefold(), e.port) for e in self._model.entries()}
-        fresh = []
+            return 0, invalid
+        known = {(e.host.casefold(), e.port): e for e in self._model.entries()}
+        tab = self._proxy.group
+        fresh, moved = [], 0
         for host in parsed:
             key = (host.host.casefold(), host.port)
             if key not in known:
-                known.add(key)
+                known[key] = None  # typed twice: added once
                 fresh.append(host)
+                continue
+            entry = known[key]
+            if entry is not None and tab is not None and entry.group != tab:
+                # Already listed: with a tab open, it moves into the tab.
+                entry.group = tab
+                self._model.refresh_row_for_key(entry.key)
+                moved += 1
+        if moved:
+            self._proxy.invalidateFilter()
+            self._dashboard.refresh()
         entries = self._entries_from_parsed(fresh)
         if not entries:
-            return 0, ""
+            self._update_status_bar()
+            return moved, ""
         self._model.add_entries(entries)
         self._show_new_hosts()
         self._push_targets()
         self._update_status_bar()
         self.start_pinging()
-        return len(entries), ""
+        return len(entries) + moved, ""
 
     def load_host_list(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -694,8 +712,8 @@ class MainWindow(QMainWindow):
         if not path:
             return
         try:
-            with open(path, encoding="utf-8", errors="replace") as handle:
-                text = handle.read()
+            with open(path, "rb") as handle:
+                text = hostfile.decode_host_list(handle.read())
         except OSError as exc:
             QMessageBox.warning(self, "Load Host List", f"Could not read the file:\n{exc}")
             return
@@ -706,7 +724,9 @@ class MainWindow(QMainWindow):
         except hostfile.HostListError as exc:
             QMessageBox.warning(self, "Load Host List", str(exc))
             return
-        self._model.set_entries(self._entries_from_parsed(parsed))
+        self._model.set_entries(self._entries_from_parsed(parsed, join_tab=False))
+        self._adopt_groups()
+        self.show_host_tab(None)  # the open tab may hold none of the new hosts
         self._show_new_hosts()
         self._history.clear()
         self._forget_removed_hosts()
@@ -775,10 +795,98 @@ class MainWindow(QMainWindow):
         rows = self._selected_rows()
         if not rows:
             return
-        self._model.remove_rows(rows)
-        self._forget_removed_hosts()
+        self._remove_rows(rows)
         self._push_targets()
         self._update_status_bar()
+
+    def _remove_rows(self, rows: list[int]) -> None:
+        if rows:
+            self._model.remove_rows(rows)
+            self._forget_removed_hosts()
+
+    # -- host tabs -----------------------------------------------------------
+
+    def host_tabs(self) -> list[str]:
+        """The overview's tab names, in order (not counting All hosts)."""
+        return [name for name in self.settings.host_tabs.split("\n") if name]
+
+    def _set_host_tabs(self, names: list[str]) -> None:
+        self.settings.host_tabs = "\n".join(dict.fromkeys(n for n in names if n))
+        self._dashboard.refresh_tabs()
+
+    def _adopt_groups(self) -> None:
+        """A tab for every group the hosts carry (from a host-list file)."""
+        tabs = self.host_tabs()
+        new = [e.group for e in self._model.entries() if e.group and e.group not in tabs]
+        if new:
+            self._set_host_tabs(tabs + new)
+
+    def show_host_tab(self, name: str | None) -> None:
+        """Show only the hosts of tab `name`; None shows every host."""
+        self._proxy.set_group(name)
+        self._dashboard.refresh_tabs()
+        self._dashboard.refresh()
+        self._update_status_bar()
+
+    @staticmethod
+    def clean_tab_name(name: str) -> str:
+        return " ".join(name.split())
+
+    def next_tab_name(self) -> str:
+        """A name for a new tab: Tab 1, or the lowest number not taken."""
+        taken = set(self.host_tabs())
+        number = 1
+        while f"Tab {number}" in taken:
+            number += 1
+        return f"Tab {number}"
+
+    def add_host_tab(self, name: str) -> str:
+        """Add tab `name` and open it; returns why not, or ""."""
+        name = self.clean_tab_name(name)
+        if not name:
+            return "A tab needs a name"
+        if name in self.host_tabs():
+            return f"There's already a tab named {name}"
+        self._set_host_tabs(self.host_tabs() + [name])
+        self.show_host_tab(name)
+        return ""
+
+    def rename_host_tab(self, old: str, new: str) -> str:
+        new = self.clean_tab_name(new)
+        if not new:
+            return "A tab needs a name"
+        if new == old:
+            return ""
+        if new in self.host_tabs():
+            return f"There's already a tab named {new}"
+        for entry in self._model.entries():
+            if entry.group == old:
+                entry.group = new
+                self._model.refresh_row_for_key(entry.key)
+        self._set_host_tabs([new if n == old else n for n in self.host_tabs()])
+        if self._proxy.group == old:
+            self._proxy.set_group(new)
+        self._dashboard.refresh_tabs()
+        return ""
+
+    def reorder_host_tabs(self, names: list[str]) -> None:
+        """Put the tabs in the order of `names` (the same tabs, dragged)."""
+        if sorted(names) == sorted(self.host_tabs()):
+            self._set_host_tabs(names)
+        else:
+            self._dashboard.refresh_tabs()
+
+    def remove_host_tab(self, name: str) -> None:
+        """Close tab `name` and remove its hosts from the list."""
+        self._remove_rows([row for row, e in enumerate(self._model.entries()) if e.group == name])
+        self._push_targets()
+        self._set_host_tabs([n for n in self.host_tabs() if n != name])
+        if self._proxy.group == name:
+            self.show_host_tab(None)
+        else:
+            self._proxy.invalidateFilter()
+            self._dashboard.refresh()
+            self._update_status_bar()
 
     def clear_all_hosts(self) -> None:
         """The toolbar trash button: wipes the whole host list, regardless

@@ -171,6 +171,8 @@ class HostFilterProxy(QSortFilterProxyModel):
         self.display_mode = DisplayMode.ALL
         self.hide_disabled = False
         self.search_text = ""
+        #: Only hosts in this group (a host tab); None shows every host.
+        self.group: str | None = None
         #: Column index -> header text shown instead of the column's title
         #: (exports keep the full titles; the grid can use shorter ones).
         self.header_titles: dict[int, str] = {}
@@ -186,6 +188,10 @@ class HostFilterProxy(QSortFilterProxyModel):
 
     def set_search_text(self, text: str) -> None:
         self.search_text = text.strip().casefold()
+        self.invalidateFilter()
+
+    def set_group(self, group: str | None) -> None:
+        self.group = group
         self.invalidateFilter()
 
     def set_display_mode(self, mode: DisplayMode) -> None:
@@ -224,12 +230,15 @@ class HostFilterProxy(QSortFilterProxyModel):
     def filterAcceptsRow(self, row: int, parent: QModelIndex) -> bool:
         # Qt re-asks about every row of each dataChanged, several times a
         # second; with nothing to filter out, answer before any lookups.
-        if self.display_mode is DisplayMode.ALL and not self.hide_disabled and not self.search_text:
+        if (self.display_mode is DisplayMode.ALL and not self.hide_disabled
+                and not self.search_text and self.group is None):
             return True
         source = self.sourceModel()
         entry = source.entry_at(row) if isinstance(source, HostTableModel) else None
         if entry is None:
             return True
+        if self.group is not None and entry.group != self.group:
+            return False
         if self.search_text and not any(
             self.search_text in str(value).casefold()
             for value in (

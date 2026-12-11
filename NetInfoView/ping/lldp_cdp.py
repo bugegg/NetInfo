@@ -23,13 +23,13 @@ except ImportError:  # Windows: no /dev/bpf; Npcap is used instead
     fcntl = None
 import ipaddress
 import os
-import select
 import struct
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from ..osinfo import IS_WINDOWS
+from .waiting import ready
 
 #: Long enough for a 60 s CDP announcement to arrive.
 DEFAULT_LISTEN_SECONDS = 65
@@ -535,8 +535,8 @@ def listen(
             left = deadline - time.monotonic()
             if left <= 0:
                 break
-            ready, _, _ = select.select(list(descriptors), [], [], min(left, 0.25))
-            for fd in ready:
+            readable, _ = ready(list(descriptors), (), min(left, 0.25))
+            for fd in readable:
                 try:
                     buffer = os.read(fd, BUFFER_SIZE)
                 except BlockingIOError:

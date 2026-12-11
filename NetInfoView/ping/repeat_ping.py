@@ -56,8 +56,8 @@ _CHAR_FOR_STATUS = {
 
 #: What each character means, for the window's legend.
 LEGEND = (
-    ("!", "reply"), (".", "timeout"), ("U", "unreachable"), ("Q", "source quench"),
-    ("&", "TTL expired"), ("?", "other / send error"),
+    ("!", "reply"), (".", "timeout"), ("U", "unreachable"), ("M", "fragmentation needed"),
+    ("Q", "source quench"), ("&", "TTL expired"), ("?", "other / send error"),
 )
 
 

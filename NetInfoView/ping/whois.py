@@ -108,14 +108,16 @@ Ask = Callable[[str, str, int], str]
 
 def ask(server: str, text: str, port: int = WHOIS_PORT) -> str:
     """One whois exchange: send ``text``, read until the server hangs up."""
+    chunks: list[bytes] = []
     try:
         with socket.create_connection((server, port), timeout=TIMEOUT_S) as sock:
             sock.sendall(text.encode("utf-8", "replace") + b"\r\n")
-            chunks = []
             while chunk := sock.recv(4096):
                 chunks.append(chunk)
-    except OSError:
-        return ""
+    # A server that stops sending without hanging up times out: keep what
+    # came. A bad referral name or port fails before connecting.
+    except (OSError, UnicodeError, ValueError, OverflowError):
+        pass
     return b"".join(chunks).decode("utf-8", "replace").replace("\r\n", "\n")
 
 
@@ -124,7 +126,10 @@ def referral(output: str) -> tuple[str, int] | None:
     match = _REFERRAL.search(output)
     if match is None:
         return None
-    return match.group(1).lower(), int(match.group(2) or WHOIS_PORT)
+    port = int(match.group(2) or WHOIS_PORT)
+    if not 0 < port <= 65535:
+        return None
+    return match.group(1).lower(), port
 
 
 def query_direct(text: str, server: str = "", ask: Ask = ask) -> str:

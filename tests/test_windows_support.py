@@ -484,3 +484,36 @@ def test_capture_asks_npcap_for_immediate_delivery(monkeypatch):
     calls.clear()
     npcap.Capture("x", program).close()  # LLDP/CDP: as before
     assert calls == [("open", npcap.READ_TIMEOUT_MS)]
+
+
+def test_whois_ignores_a_referral_to_an_impossible_port():
+    from NetInfoView.ping import whois
+
+    assert whois.referral("refer: whois.x.net:99999") is None
+    assert whois.referral("refer: whois.x.net:4343") == ("whois.x.net", 4343)
+
+
+def test_whois_keeps_what_came_before_a_timeout(monkeypatch):
+    import socket
+
+    from NetInfoView.ping import whois
+
+    class Stalls:
+        chunks = [b"netname: X\n"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def sendall(self, data):
+            pass
+
+        def recv(self, size):
+            if self.chunks:
+                return self.chunks.pop(0)
+            raise socket.timeout("timed out")
+
+    monkeypatch.setattr(whois.socket, "create_connection", lambda *a, **k: Stalls())
+    assert "netname: X" in whois.ask("whois.example", "8.8.8.8")

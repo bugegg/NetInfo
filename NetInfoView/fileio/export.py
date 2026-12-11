@@ -75,7 +75,10 @@ def save(
     columns: Sequence[Column] = COLUMNS,
     include_header: bool = True,
 ) -> None:
-    with open(path, "w", encoding="utf-8", newline="") as handle:
+    # Excel opens a CSV or tab file without a BOM as the ANSI code page,
+    # garbling Thai and other non-ASCII host names.
+    bom = fmt in (ExportFormat.CSV, ExportFormat.TAB)
+    with open(path, "w", encoding="utf-8-sig" if bom else "utf-8", newline="") as handle:
         handle.write(render(entries, fmt, columns, include_header))
 
 

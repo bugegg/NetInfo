@@ -38,6 +38,10 @@ MAX_REQUESTS = 400
 MAX_CISCO_VLANS = 64
 #: Up with more MACs than this behind it: a switch or AP, not one device.
 UPLINK_MACS = 8
+#: Broadcast packets a second coming in on one port that make a broadcast
+#: storm (a loop, or a NIC gone wrong): an office LAN sees tens a second
+#: at most; a loop drives thousands.
+BROADCAST_STORM_PPS = 1000
 
 VERSION_1, VERSION_2C = snmp_test.VERSION_1, snmp_test.VERSION_2C
 
@@ -62,6 +66,10 @@ IF_HC_IN_OCTETS = (1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 6)
 IF_HC_OUT_OCTETS = (1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 10)
 IF_IN_OCTETS = (1, 3, 6, 1, 2, 1, 2, 2, 1, 10)
 IF_OUT_OCTETS = (1, 3, 6, 1, 2, 1, 2, 2, 1, 16)
+#: Broadcast packets received: ifHCInBroadcastPkts (64-bit, v2c) and
+#: ifInBroadcastPkts (32-bit).
+IF_HC_IN_BROADCAST = (1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 9)
+IF_IN_BROADCAST = (1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 3)
 DUPLEX = (1, 3, 6, 1, 2, 1, 10, 7, 2, 1, 19)
 
 BASE_PORT_IF_INDEX = (1, 3, 6, 1, 2, 1, 17, 1, 4, 1, 2)
@@ -94,6 +102,8 @@ ERR_DISABLE_CAUSES = {
 }
 #: cdpCacheAddress: the neighbour's address, 4 bytes for IPv4.
 CDP_ADDRESS = (1, 3, 6, 1, 4, 1, 9, 9, 23, 1, 2, 1, 1, 4)
+#: cdpCachePlatform: the neighbour's model ("cisco WS-C2960X-48FPD-L").
+CDP_PLATFORM = (1, 3, 6, 1, 4, 1, 9, 9, 23, 1, 2, 1, 1, 8)
 
 #: IF-MIB ifStackStatus, indexed <higher ifIndex>.<lower ifIndex>: a
 #: Port-channel over its member ports (Cisco, most others).
@@ -111,6 +121,8 @@ LLDP_LOC_PORT_DESC = (1, 0, 8802, 1, 1, 2, 1, 3, 7, 1, 4)
 LLDP_REM_PORT_ID = (1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 7)
 LLDP_REM_PORT_DESC = (1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 8)
 LLDP_REM_SYS_NAME = (1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 9)
+#: lldpRemSysDesc: the neighbour's own description (model, OS version).
+LLDP_REM_SYS_DESC = (1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 10)
 #: lldpRemManAddrIfSubtype: the neighbour's management address is in the
 #: index: <time>.<local port>.<remote index>.<family 1=IPv4>.<length 4>.<a.b.c.d>.
 LLDP_REM_MAN_ADDR = (1, 0, 8802, 1, 1, 2, 1, 4, 2, 1, 3)
@@ -127,12 +139,13 @@ NOT_FRONT_PANEL = re.compile(
 )
 
 #: Port states, in the legend's order.
-CONNECTED, UPLINK, ERROR, NOT_CONNECTED, DISABLED = (
-    "connected", "uplink", "error", "notconnect", "disabled")
+CONNECTED, UPLINK, ERROR, STORM, NOT_CONNECTED, DISABLED = (
+    "connected", "uplink", "error", "storm", "notconnect", "disabled")
 STATE_LABELS = {
     CONNECTED: "Connected",
     UPLINK: "Uplink / trunk",
     ERROR: "Errors",
+    STORM: "Broadcast storm",
     NOT_CONNECTED: "Not connected",
     DISABLED: "Admin down",
 }
@@ -184,11 +197,18 @@ class PortInfo:
     #: Its error counters went up lately (set by the live poll): a fault
     #: now, unlike errors counted up long before.
     errors_rising: bool = False
+    #: Broadcasts coming in at BROADCAST_STORM_PPS or more lately (set by
+    #: the live poll).
+    broadcast_storm: bool = False
     #: Where it sits: the stack member / slot ("1"), its number on the
     #: panel (29), and whether it's in the uplink (SFP) group.
     member: str = ""
     number: int = 0
     uplink_group: bool = False
+    #: The line card within the member, for a chassis whose ports are named
+    #: switch/slot/subslot/port (Gi2/6/0/9 on a C9400 in StackWise Virtual):
+    #: "6". "" when the names don't say.
+    card: str = ""
 
     @property
     def state(self) -> str:
@@ -196,6 +216,8 @@ class PortInfo:
             return DISABLED
         if self.err_disabled or self.errors_rising:
             return ERROR
+        if self.broadcast_storm and self.oper_up:
+            return STORM
         if not self.oper_up:
             return NOT_CONNECTED
         if self.trunk or self.neighbor or len(self.macs) > UPLINK_MACS:
@@ -215,6 +237,22 @@ class MacEntry:
 
 
 @dataclass
+class Neighbor:
+    """A device heard over LLDP or CDP on one of the switch's ports."""
+    if_index: int
+    #: This switch's port ("GigabitEthernet1/0/48").
+    port: str
+    name: str
+    #: The port on the neighbour it's heard from.
+    remote_port: str = ""
+    ip: str = ""
+    #: Its model or description, as it gives it.
+    platform: str = ""
+    #: "LLDP", "CDP", or "LLDP, CDP" when both name it.
+    protocol: str = ""
+
+
+@dataclass
 class SwitchInfo:
     ip: str
     community: str = ""
@@ -228,6 +266,8 @@ class SwitchInfo:
     #: The Port-channels / LAGs, drawn apart from the front-panel ports.
     lags: list[PortInfo] = field(default_factory=list)
     mac_table: list[MacEntry] = field(default_factory=list)
+    #: Every LLDP / CDP neighbour, port by port.
+    neighbors: list[Neighbor] = field(default_factory=list)
     #: Why there's no answer; "" when the switch answered.
     error: str = ""
 
@@ -239,6 +279,12 @@ class SwitchInfo:
             if port.member not in seen:
                 seen.append(port.member)
         return seen
+
+    @property
+    def units(self) -> list[tuple[str, str]]:
+        """Each (member, line card) the panel draws a block for, in order;
+        the card is "" when the names don't name one."""
+        return list(dict.fromkeys((port.member, port.card) for port in self.ports))
 
 
 # --- SNMP --------------------------------------------------------------------
@@ -571,6 +617,10 @@ class Tables:
     cdp_device_id: Rows = field(default_factory=dict)
     cdp_device_port: Rows = field(default_factory=dict)
     cdp_address: Rows = field(default_factory=dict)
+    cdp_platform: Rows = field(default_factory=dict)
+    lldp_rem_sys_desc: Rows = field(default_factory=dict)
+    #: Built from the tables above by build_ports.
+    neighbors: list = field(default_factory=list)
     err_disable: Rows = field(default_factory=dict)
     lldp_rem_man_addr: Rows = field(default_factory=dict)
     lag_attached: Rows = field(default_factory=dict)
@@ -643,7 +693,7 @@ def read_tables(session: Session) -> Tables:
         ("lldp_loc_port_id", LLDP_LOC_PORT_ID), ("lldp_loc_port_desc", LLDP_LOC_PORT_DESC),
         ("lldp_rem_sys_name", LLDP_REM_SYS_NAME), ("lldp_rem_port_id", LLDP_REM_PORT_ID),
         ("lldp_rem_port_desc", LLDP_REM_PORT_DESC), ("lag_attached", LAG_ATTACHED),
-        ("lldp_rem_man_addr", LLDP_REM_MAN_ADDR),
+        ("lldp_rem_man_addr", LLDP_REM_MAN_ADDR), ("lldp_rem_sys_desc", LLDP_REM_SYS_DESC),
         ("if_stack", IF_STACK_STATUS),
     ):
         setattr(t, name, session.walk(oid))
@@ -677,6 +727,8 @@ def read_tables(session: Session) -> Tables:
         t.cdp_device_id = session.walk(CDP_DEVICE_ID)
         t.cdp_device_port = session.walk(CDP_DEVICE_PORT)
         t.cdp_address = session.walk(CDP_ADDRESS)
+        if t.cdp_device_id:
+            t.cdp_platform = session.walk(CDP_PLATFORM)
         t.err_disable = session.walk(CISCO_ERR_DISABLE)
     t.fdb = read_fdb(session, _bridge_to_if(t.base_port_if_index), cisco)
     return t
@@ -732,9 +784,9 @@ def build_ports(t: Tables) -> list[PortInfo]:
         if index and index[0] in ports:
             cause = _int(cell)
             ports[index[0]].err_disabled = ERR_DISABLE_CAUSES.get(cause, f"cause {cause}")
-    _add_neighbors(t, ports, bridge_to_if)
+    t.neighbors = _add_neighbors(t, ports, bridge_to_if)
     _place(list(ports.values()))
-    return sorted(ports.values(), key=lambda p: (p.member, p.uplink_group, p.number, p.if_index))
+    return sorted(ports.values(), key=panel_order)
 
 
 def _port_from_row(t: Tables, index: tuple[int, ...], name: str) -> PortInfo:
@@ -874,7 +926,10 @@ def _add_lags_from_counters(t: Tables, ports: dict[int, PortInfo]) -> None:
         candidates = [port for port in candidates if not port.lag]
 
 
-def _add_neighbors(t: Tables, ports: dict[int, PortInfo], bridge_to_if: dict[int, int]) -> None:
+def _add_neighbors(t: Tables, ports: dict[int, PortInfo],
+                   bridge_to_if: dict[int, int]) -> list[Neighbor]:
+    """Sets each port's neighbor (the first heard) and returns every
+    neighbour, LLDP's first; one CDP names too is merged into it."""
     by_name: dict[str, PortInfo] = {}
     for port in ports.values():
         for text in (port.name, port.descr):
@@ -888,6 +943,9 @@ def _add_neighbors(t: Tables, ports: dict[int, PortInfo], bridge_to_if: dict[int
                 return by_name[text]
         return ports.get(number) or ports.get(bridge_to_if.get(number, -1))
 
+    found: list[Neighbor] = []
+    #: (local port, remote index) -> its LLDP neighbour, for the addresses.
+    lldp: dict[tuple[int, int], Neighbor] = {}
     for index, cell in t.lldp_rem_sys_name.items():
         if len(index) < 3:
             continue
@@ -897,32 +955,74 @@ def _add_neighbors(t: Tables, ports: dict[int, PortInfo], bridge_to_if: dict[int
         remote = (_port_text(t.lldp_rem_port_desc.get(index))
                   or _port_text(t.lldp_rem_port_id.get(index)))
         name = _text(cell) or "?"
-        port.neighbor = f"{name} ({remote})" if remote else name
+        if not port.neighbor:
+            port.neighbor = f"{name} ({remote})" if remote else name
+        neighbor = Neighbor(port.if_index, port.name, name, remote,
+                            platform=" ".join(_text(t.lldp_rem_sys_desc.get(index)).split()),
+                            protocol="LLDP")
+        lldp[(index[1], index[2])] = neighbor
+        found.append(neighbor)
     for index in t.lldp_rem_man_addr:
         # <time>.<local port>.<remote index>.1.4.<a.b.c.d>: an IPv4 address.
         if len(index) == 9 and index[3] == 1 and index[4] == 4:
+            address = ".".join(str(part) for part in index[5:])
             port = local_port(index[1])
             if port is not None and not port.neighbor_ip:
-                port.neighbor_ip = ".".join(str(part) for part in index[5:])
+                port.neighbor_ip = address
+            neighbor = lldp.get((index[1], index[2]))
+            if neighbor is not None and not neighbor.ip:
+                neighbor.ip = address
     for index, cell in t.cdp_device_id.items():
         if len(index) < 2 or index[0] not in ports:
             continue
         port = ports[index[0]]
         address = t.cdp_address.get(index)
-        if not port.neighbor_ip and address and len(address[1]) == 4:
-            port.neighbor_ip = ".".join(str(b) for b in address[1])
-        if port.neighbor:
-            continue
+        ip = ".".join(str(b) for b in address[1]) if address and len(address[1]) == 4 else ""
+        if not port.neighbor_ip and ip:
+            port.neighbor_ip = ip
         remote = _text(t.cdp_device_port.get(index))
         name = _text(cell)
-        port.neighbor = f"{name} ({remote})" if remote else name
+        if not port.neighbor:
+            port.neighbor = f"{name} ({remote})" if remote else name
+        # Only an LLDP row can be the same device: two CDP rows on one port
+        # are two devices (behind a hub), and names alike with different
+        # addresses are too.
+        same = next((n for n in found if n.protocol == "LLDP" and n.if_index == port.if_index and (
+            (ip and n.ip == ip)
+            or (_same_device(n.name, name) and not (ip and n.ip and n.ip != ip)))), None)
+        if same is not None:
+            same.protocol = "LLDP, CDP"
+            same.ip = same.ip or ip
+            same.remote_port = same.remote_port or remote
+            continue
+        found.append(Neighbor(port.if_index, port.name, name, remote, ip,
+                              _text(t.cdp_platform.get(index)), "CDP"))
+    return found
+
+
+def _same_device(a: str, b: str) -> bool:
+    """LLDP's system name and CDP's device ID for one device: CDP's often
+    has the domain or a serial in brackets after it."""
+    def short(name: str) -> str:
+        return re.split(r"[.(]", name.lower(), maxsplit=1)[0].strip()
+    return bool(short(a)) and short(a) == short(b)
+
+
+def _number(text: str) -> tuple[int, str]:
+    """Sorts "2" before "10", and "" first."""
+    return (int(text), "") if text.isdigit() else (-1, text)
+
+
+def panel_order(port: PortInfo) -> tuple:
+    """Member, line card, main block before uplinks, then port number."""
+    return (_number(port.member), _number(port.card), port.uplink_group, port.number, port.if_index)
 
 
 def _place(ports: list[PortInfo]) -> None:
-    """Number each port and put it on its stack member / slot; within a
-    member the most common kind of name (Gi1/0/x) is the main block and the
-    rest (Te1/1/x) the uplinks."""
-    keys: dict[int, tuple[str, str, tuple[int, ...]]] = {}
+    """Number each port and put it on its stack member / slot (and line
+    card); within each the most common kind of name (Gi1/0/x) is the main
+    block and the rest (Te1/1/x) the uplinks."""
+    keys: dict[int, tuple] = {}
     for port in ports:
         prefix, numbers = split_name(port.name) or ("", [port.if_index])
         member = str(numbers[0]) if len(numbers) >= 3 else ""
@@ -930,9 +1030,18 @@ def _place(ports: list[PortInfo]) -> None:
             member = str(numbers[0])  # "1/24" (HP, Juniper-like slot/port)
         port.member = member
         port.number = numbers[-1]
-        keys[port.if_index] = (member, prefix, tuple(numbers[1:-1]) if member else tuple(numbers[:-1]))
-    for member in {p.member for p in ports}:
-        group = [p for p in ports if p.member == member]
+        port.card = ""
+        if len(numbers) >= 4:
+            # switch/slot/subslot/port: a card's ports change name with
+            # their speed (Gi2/6/0/1, Te2/6/0/2), so the name's kind
+            # doesn't split the card.
+            port.card = str(numbers[1])
+            keys[port.if_index] = (member, port.card, tuple(numbers[2:-1]))
+        else:
+            keys[port.if_index] = (member, prefix,
+                                   tuple(numbers[1:-1]) if member else tuple(numbers[:-1]))
+    for unit in {(p.member, p.card) for p in ports}:
+        group = [p for p in ports if (p.member, p.card) == unit]
         main = Counter(keys[p.if_index] for p in group).most_common(1)[0][0]
         for port in group:
             port.uplink_group = keys[port.if_index] != main
@@ -992,6 +1101,16 @@ class PortStatus:
     out_octets: int | None = None
     in_errors: int | None = None
     out_errors: int | None = None
+    #: Broadcast packets received so far.
+    in_broadcast: int | None = None
+
+
+def packet_rate(before: int | None, after: int | None, seconds: float) -> float | None:
+    """Packets a second between two counter readings; None when either is
+    missing or the counter wrapped or was reset."""
+    if before is None or after is None or seconds <= 0 or after < before:
+        return None
+    return (after - before) / seconds
 
 
 def poll_status(ip: str, community: str, version: int, timeout: float = DEFAULT_TIMEOUT,
@@ -1015,6 +1134,9 @@ def poll_status(ip: str, community: str, version: int, timeout: float = DEFAULT_
             if not counters_in:
                 counters_in, counters_out = session.walk(IF_IN_OCTETS), session.walk(IF_OUT_OCTETS)
             errors_in, errors_out = session.walk(IF_IN_ERRORS), session.walk(IF_OUT_ERRORS)
+            broadcast = session.walk(IF_HC_IN_BROADCAST) if version == VERSION_2C else {}
+            if not broadcast:
+                broadcast = session.walk(IF_IN_BROADCAST)
     except OSError:
         return {}
     for index, cell in oper.items():
@@ -1027,6 +1149,7 @@ def poll_status(ip: str, community: str, version: int, timeout: float = DEFAULT_
             out_octets=_int(counters_out[index]) if index in counters_out else None,
             in_errors=_int(errors_in[index]) if index in errors_in else None,
             out_errors=_int(errors_out[index]) if index in errors_out else None,
+            in_broadcast=_int(broadcast[index]) if index in broadcast else None,
         )
     return statuses
 
@@ -1091,12 +1214,13 @@ def fetch(ip: str, communities: list[str], timeout: float = DEFAULT_TIMEOUT,
         tables = read_tables(session)
         info.ports = build_ports(tables)
         split_uplinks_by_model(info.ports, info.model)
-        info.ports.sort(key=lambda p: (p.member, p.uplink_group, p.number, p.if_index))
+        info.ports.sort(key=panel_order)
         lags = build_lags(tables, info.ports)
         # Only the Port-channels with members on the panel are drawn; the
         # MAC table still names the others' MACs.
         info.lags = [lag for lag in lags if lag.members]
         info.mac_table = build_mac_table(tables, info.ports + lags)
+        info.neighbors = tables.neighbors
     if not info.ports:
         info.error = "The switch answered but listed no Ethernet ports"
     return info

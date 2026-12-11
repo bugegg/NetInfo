@@ -267,8 +267,9 @@ def test_settings_opens_the_options_dialog(window):
     assert settings.menu() is None  # no drop-down in the way
     settings.click()
     assert opened == [True]
-    for action in (window.action_dark, window.action_about):
-        assert action in window._table.actions()
+    assert window.action_about in window._table.actions()
+    # Dark mode lives on the header switch now, not the right-click menu.
+    assert window.action_dark not in window._table.actions()
 
 
 def test_devices_opens_add_hosts(window):
@@ -300,7 +301,7 @@ def test_right_click_menu_keeps_only_host_actions_and_view_toggles(window):
         window.action_snmp_test.text(), window.action_switch_ports.text(),
         window.action_port_scan.text(),
         window.action_remove.text(), window.action_clear_all.text(),
-        window.action_dark.text(), window.action_autosize.text(), window.action_about.text(),
+        window.action_about.text(),
     ]
     # Dropped from the menu, still working through their shortcuts.
     for action in (window.action_copy, window.action_add, window.action_load):

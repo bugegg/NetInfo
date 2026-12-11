@@ -637,6 +637,15 @@ def test_add_hosts_refuses_an_oversized_range_and_stays_open(qapp, monkeypatch):
     assert "16,777,216 addresses" in warnings[0]
 
 
+def test_add_hosts_refuses_an_invalid_host_and_stays_open(qapp, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    dialog = AddHostsDialog(initial_text="10.0.0.1\nbad_host!\n#--- notes ---")
+    dialog.accept()
+    assert dialog.result() != QDialog.DialogCode.Accepted
+    assert warnings == ["Not a valid IP address or host name: bad_host!"]
+
+
 def test_status_bar_counts_hosts_hidden_by_display_mode(window):
     from NetInfoView.settings import DisplayMode
 
@@ -774,6 +783,8 @@ def test_quick_add_hosts(window, monkeypatch):
     assert count == 0 and error == "Not a valid IP address or host name: 192.168.1.300"
     count, error = window.quick_add_hosts("10.0.0.0/8")
     assert count == 0 and "limit" in error
+    count, error = window.quick_add_hosts("fe80::1")
+    assert count == 0 and "IPv6" in error
 
 
 def test_updates_window_reports_every_outcome(window, monkeypatch):
@@ -823,3 +834,180 @@ def test_quick_add_alerts_on_a_bad_address(window, monkeypatch):
     assert alerts == ["Not a valid IP address or host name: 192.168.1.999"]
     assert field.text() == "192.168.1.999" and field.property("error")
     assert window._model.rowCount() == 0
+
+
+# -- host tabs -----------------------------------------------------------------
+
+def _visible_hosts(window):
+    return sorted(e.host for e in window._visible_entries())
+
+
+def test_host_tabs_add_filter_rename_and_delete(window, monkeypatch):
+    monkeypatch.setattr(window, "start_pinging", lambda: None)
+    window.quick_add_hosts("10.0.0.1")
+    assert window.add_host_tab("  Core   switches ") == ""
+    assert window.host_tabs() == ["Core switches"]
+    assert window._proxy.group == "Core switches"  # opened
+    assert _visible_hosts(window) == []
+    window.quick_add_hosts("10.0.0.2")  # joins the open tab
+    assert _visible_hosts(window) == ["10.0.0.2"]
+    assert window._dashboard.host_tab_bar.count() == 2
+
+    assert window.add_host_tab("Core switches") != ""  # no duplicates
+    assert window.add_host_tab("   ") != ""
+
+    assert window.rename_host_tab("Core switches", "Core") == ""
+    assert window.host_tabs() == ["Core"]
+    assert window._model.entries()[1].group == "Core"
+    assert _visible_hosts(window) == ["10.0.0.2"]
+
+    window.show_host_tab(None)
+    assert _visible_hosts(window) == ["10.0.0.1", "10.0.0.2"]
+    window.remove_host_tab("Core")
+    assert window.host_tabs() == []
+    assert [e.host for e in window._model.entries()] == ["10.0.0.1"]  # its host went with it
+
+
+def test_loaded_groups_become_tabs(window):
+    window._model.set_entries(window._entries_from_parsed(parse_host_list("10.0.0.1\n")))
+    window._model.entries()[0].group = "Branch"
+    window._adopt_groups()
+    assert window.host_tabs() == ["Branch"]
+
+
+def test_ungrouped_hosts_after_a_group_round_trip():
+    from types import SimpleNamespace
+
+    from NetInfoView.fileio.hostfile import format_host_list
+
+    entries = [SimpleNamespace(host=h, port=None, enabled=True, description="", group=g)
+               for h, g in (("10.0.0.1", "Lab"), ("10.0.0.2", ""))]
+    parsed = parse_host_list(format_host_list(entries))
+    assert [(p.host, p.group) for p in parsed] == [("10.0.0.1", "Lab"), ("10.0.0.2", "")]
+
+
+def test_new_tabs_get_default_names(window):
+    assert window.next_tab_name() == "Tab 1"
+    window._dashboard.add_tab_button.click()
+    window._dashboard.add_tab_button.click()
+    assert window.host_tabs() == ["Tab 1", "Tab 2"]
+    assert window._proxy.group == "Tab 2"  # opened
+    window.remove_host_tab("Tab 1")
+    assert window.next_tab_name() == "Tab 1"  # the gap is reused
+
+
+def test_clicking_a_tabs_close_button_deletes_it(window, monkeypatch):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+
+    monkeypatch.setattr(window, "start_pinging", lambda: None)
+    window.add_host_tab("Lab")
+    window.quick_add_hosts("10.0.0.1")
+    bar = window._dashboard.host_tab_bar
+    bar.resize(bar.sizeHint())
+    assert not bar.closable(0)  # All hosts stays
+    QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=bar.close_rect(1).center().toPoint())
+    assert window.host_tabs() == []
+    assert window._proxy.group is None
+    assert window._model.entries() == []  # its host went with it
+
+
+def test_quick_adding_a_listed_host_in_a_tab_moves_it_there(window, monkeypatch):
+    monkeypatch.setattr(window, "start_pinging", lambda: None)
+    window.quick_add_hosts("10.0.0.1 10.0.0.2")
+    window.add_host_tab("Lab")
+    assert window.quick_add_hosts("10.0.0.1, 10.0.0.3") == (2, "")  # one moved, one new
+    assert _visible_hosts(window) == ["10.0.0.1", "10.0.0.3"]
+    assert window._model.rowCount() == 3  # nothing duplicated
+    assert window.quick_add_hosts("10.0.0.1") == (0, "")  # already in this tab
+
+
+def test_a_loaded_host_list_does_not_join_the_open_tab(window, monkeypatch, tmp_path):
+    from NetInfoView.ui import main_window
+
+    monkeypatch.setattr(window, "start_pinging", lambda: None)
+    window.add_host_tab("A")
+    path = tmp_path / "hosts.txt"
+    path.write_bytes("\ufeff10.0.0.1\nGroup: B\n10.0.0.2\n".encode("utf-8"))
+    monkeypatch.setattr(main_window.QFileDialog, "getOpenFileName",
+                        lambda *a, **k: (str(path), ""))
+    window.load_host_list()
+    assert [(e.host, e.group) for e in window._model.entries()] == [
+        ("10.0.0.1", ""), ("10.0.0.2", "B")]
+    assert window._proxy.group is None
+
+
+def test_tabs_can_be_dragged_into_a_new_order(window, monkeypatch):
+    from PyQt6.QtCore import QPoint, Qt
+    from PyQt6.QtTest import QTest
+
+    monkeypatch.setattr(window, "start_pinging", lambda: None)
+    for name in ("A", "B", "C"):
+        window.add_host_tab(name)
+    window.quick_add_hosts("10.0.0.1")  # joins C, the open tab
+    bar = window._dashboard.host_tab_bar
+    bar.resize(bar.sizeHint())
+    bar.show()
+    # Drag C (index 3) onto A (index 1).
+    start, end = bar.tabRect(3).center(), bar.tabRect(1).center()
+    QTest.mousePress(bar, Qt.MouseButton.LeftButton, pos=start)
+    for x in range(start.x(), end.x() - 1, -5):
+        QTest.mouseMove(bar, QPoint(x, start.y()))
+    QTest.mouseRelease(bar, Qt.MouseButton.LeftButton, pos=end)
+    assert window.host_tabs() == ["C", "A", "B"]
+    assert [bar.tabText(i) for i in range(bar.count())] == ["All hosts", "C", "A", "B"]
+    assert bar.counts[1] == 1 and bar.counts[2] == 0  # each count went with its tab
+    assert window._proxy.group == "C"
+    assert [e.group for e in window._model.entries()] == ["C"]
+    # The dropped tab and the ones it passed glide into place.
+    assert bar._slide and bar._slide_timer.isActive()
+    for _ in range(40):
+        bar._step_slide()
+    assert not bar._slide and not bar._slide_timer.isActive()
+
+
+def test_all_hosts_cannot_be_dragged(window):
+    from PyQt6.QtCore import QPoint, Qt
+    from PyQt6.QtTest import QTest
+
+    window.add_host_tab("A")
+    bar = window._dashboard.host_tab_bar
+    bar.resize(bar.sizeHint())
+    bar.show()
+    start = bar.tabRect(0).center()
+    QTest.mousePress(bar, Qt.MouseButton.LeftButton, pos=start)
+    QTest.mouseMove(bar, QPoint(start.x() + 200, start.y()))
+    QTest.mouseRelease(bar, Qt.MouseButton.LeftButton, pos=QPoint(start.x() + 200, start.y()))
+    assert [bar.tabText(i) for i in range(bar.count())] == ["All hosts", "A"]
+
+
+def test_the_dragged_tab_opens_when_dropped(window):
+    from PyQt6.QtCore import QPoint, Qt
+    from PyQt6.QtTest import QTest
+
+    for name in ("A", "B", "C"):
+        window.add_host_tab(name)
+    bar = window._dashboard.host_tab_bar
+    bar.resize(bar.sizeHint())
+    bar.show()
+    # Drag A just past B and drop it where the press was: A, not B, opens.
+    start = bar.tabRect(1).center()
+    QTest.mousePress(bar, Qt.MouseButton.LeftButton, pos=start)
+    for x in range(start.x(), start.x() + bar.tabRect(2).width(), 5):
+        QTest.mouseMove(bar, QPoint(x, start.y()))
+    QTest.mouseRelease(bar, Qt.MouseButton.LeftButton, pos=start)
+    assert window.host_tabs() == ["B", "A", "C"]
+    assert window._proxy.group == "A"
+
+
+def test_all_hosts_stays_the_first_tab(window):
+    for name in ("A", "B"):
+        window.add_host_tab(name)
+    bar = window._dashboard.host_tab_bar
+    bar.moveTab(2, 0)  # B dropped before All hosts
+    bar.reordered.emit()
+    assert window.host_tabs() == ["B", "A"]
+    assert [bar.tabText(i) for i in range(bar.count())] == ["All hosts", "B", "A"]
+    # A list that isn't the same tabs is refused: nothing lost.
+    window.reorder_host_tabs(["A"])
+    assert window.host_tabs() == ["B", "A"]

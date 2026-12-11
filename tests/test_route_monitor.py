@@ -143,8 +143,8 @@ def test_log_file_round_trip_csv_and_pruning(tmp_path):
     out = tmp_path / "out.csv"
     assert export_csv(path, out, {"10.0.0.1": "gw.home"}) == 15
     lines = out.read_text().splitlines()
-    assert lines[0] == "time,hop,address,name,rtt_ms"
-    assert lines[1].endswith(",1,10.0.0.1,gw.home,2.00")
+    assert lines[0] == "time,hop,address,name,rtt_ms,unreachable"
+    assert lines[1].endswith(",1,10.0.0.1,gw.home,2.00,")
 
     import os
     os.utime(path, (0, 0))
@@ -539,3 +539,131 @@ def test_silent_rounds_count_as_loss_on_the_hops_seen():
     # The network drops: all three hops lose the round, none disappear.
     dropped = tracker.record(2.0, {})
     assert [(s.ttl, s.rtt_ms) for s in dropped.samples] == [(1, None), (2, None), (3, None)]
+
+
+def test_host_unreachable_belongs_just_past_the_router_that_sent_it():
+    # The last router can't ARP the host and says so to whichever probe it
+    # picks, here TTL 15: the host's hop is still the one past the router.
+    tracker = RouteTracker()
+    gone = Answer("10.0.0.2", 1496.0, unreachable=True)
+    result = tracker.record(1.0, {1: _hop("10.0.0.1", 1.0), 2: _hop("10.0.0.2", 2.0), 15: gone})
+    assert result.hop_count == 3 and tracker.ttls() == [1, 2, 3]
+    assert [(s.ttl, s.address, s.rtt_ms, s.unreachable) for s in result.samples] == [
+        (1, "10.0.0.1", 1.0, False), (2, "10.0.0.2", 2.0, False), (3, "10.0.0.2", None, True)]
+    # A round where the router's own reply was rate-limited away still
+    # knows where it is.
+    result = tracker.record(2.0, {1: _hop("10.0.0.1", 1.0), 3: gone})
+    assert result.hop_count == 3 and result.samples[1].rtt_ms is None
+
+
+def _unreachable_rounds(tracker, start, count):
+    """Rounds in which the router at hop 2 says the host (hop 3) can't be
+    reached, answering a probe far past it."""
+    gone = Answer("172.17.200.100", 1496.0, unreachable=True)
+    return [tracker.record(start + i, {1: _hop("172.17.120.254", 1.0), 2: _hop("172.17.200.100", 2.0),
+                                       9: gone})
+            for i in range(count)]
+
+
+def test_unreachable_is_loss_on_the_host_hop_not_a_reply():
+    tracker = RouteTracker()
+    log = RouteLog()
+    for result in _unreachable_rounds(tracker, 0.0, 4):
+        log.add(result)
+    host = log.hop(3)
+    assert (host.sent, host.lost, host.unreachable, host.avg_ms) == (4, 4, 4, None)
+    # The router's address is neither the host hop's nor a route change.
+    assert 3 not in log.addresses and 3 not in tracker.addresses and not log.changes
+    assert log.unreachable(3) == "172.17.200.100" and log.unreachable(2) == ""
+    # A rate-limited round (no answer at all) keeps it unreachable ...
+    log.add(tracker.record(10.0, {1: _hop("172.17.120.254", 1.0), 2: _hop("172.17.200.100", 2.0)}))
+    assert log.unreachable(3) == "172.17.200.100"
+    # ... a reply from the host ends it.
+    log.add(tracker.record(11.0, {1: _hop("172.17.120.254", 1.0), 2: _hop("172.17.200.100", 2.0),
+                                  3: _host("172.17.140.2", 3.0)}))
+    assert log.unreachable(3) == "" and log.addresses[3] == "172.17.140.2"
+    assert log.hop(3).unreachable == 4 and log.hop(3, since=11.0).unreachable == 0
+    assert not tracker.record(12.0, {3: _host("172.17.140.2", 3.0)}).changes
+
+
+def test_unreachable_is_logged_and_old_logs_still_read(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "new.sqlite"
+    log = RouteLogFile(path, "host", "172.17.140.2", 1.0)
+    for result in _unreachable_rounds(RouteTracker(), 0.0, 2):
+        log.write(result)
+    assert [s.unreachable for s in log.samples() if s.ttl == 3] == [True, True]
+    log.close()
+    out = tmp_path / "new.csv"
+    export_csv(path, out)
+    assert out.read_text().splitlines()[3].endswith(",3,172.17.200.100,,,yes")
+
+    # A log from before the unreachable column.
+    old = tmp_path / "old.sqlite"
+    db = sqlite3.connect(str(old))
+    db.execute("CREATE TABLE samples (t REAL, ttl INTEGER, address TEXT, rtt_ms REAL)")
+    db.execute("INSERT INTO samples VALUES (1.0, 1, '10.0.0.1', 2.0)")
+    db.commit()
+    db.close()
+    log = RouteLogFile(old)
+    assert [(s.address, s.rtt_ms, s.unreachable) for s in log.samples()] == [("10.0.0.1", 2.0, False)]
+    log.close()
+    assert export_csv(old, tmp_path / "old.csv") == 1
+    # Written to again, it gains the column.
+    log = RouteLogFile(old)
+    log.write(_unreachable_rounds(RouteTracker(), 5.0, 1)[0])
+    assert [s.unreachable for s in log.samples()] == [False, False, False, True]
+    log.close()
+
+
+def test_unreachable_bar_label():
+    from NetInfoView.ui.route_monitor_window import loss_text
+
+    assert loss_text(100, reported_by="10.0.0.2") == "Host unreachable \u2014 reported by 10.0.0.2"
+    assert loss_text(15, reported_by="10.0.0.2") == (
+        "15.00% packet loss (host unreachable, reported by 10.0.0.2)")
+
+
+def test_window_shows_an_unreachable_host_plainly(window):
+    from NetInfoView.ui.route_monitor_window import (
+        BUBBLE_BAD, BUBBLE_ROLE, IP, LATENCY, LATENCY_ROLE, LOSS_COLOR, NAME, PL, HOP)
+    from PyQt6.QtCore import Qt
+
+    window.session_target = "172.17.140.2"
+    window._on_resolved("172.17.140.2")
+    tracker = RouteTracker()
+    for result in _unreachable_rounds(tracker, 0.0, 3):
+        window._on_round(result)
+    host = window.tree.topLevelItem(2)
+    assert window.tree.topLevelItemCount() == 3
+    assert host.text(IP) == "172.17.140.2"
+    assert host.text(NAME) == "Unreachable (from 172.17.200.100)"
+    assert host.text(PL) == "100"
+    assert host.data(HOP, BUBBLE_ROLE) == BUBBLE_BAD
+    assert host.data(NAME, Qt.ItemDataRole.ForegroundRole) == LOSS_COLOR
+    data = host.data(LATENCY, LATENCY_ROLE)
+    assert data["avg"] is None and data["reported_by"] == "172.17.200.100"
+    assert "172.17.140.2 is unreachable: 172.17.200.100" in window.status.text()
+    assert "cur unreachable" in window.round_trip.text()
+    window.resize(1000, 700)
+    window.grab()
+    # The host answers again: the name and colour go back.
+    window._on_round(tracker.record(5.0, {1: _hop("172.17.120.254", 1.0), 2: _hop("172.17.200.100", 2.0),
+                                          3: _host("172.17.140.2", 3.0)}))
+    assert host.text(NAME) == "Private (172.16.0.0/12)"
+    assert host.data(NAME, Qt.ItemDataRole.ForegroundRole) is None
+    assert "is unreachable" not in window.status.text()
+
+
+def test_round_socket_ignores_replies_to_another_windows_probes(monkeypatch):
+    import struct
+
+    from NetInfoView.ping import netpath
+    from test_netpath import FakeIcmpSocket, _ip
+
+    ident = netpath.flow_ident(route_monitor.FLOW)
+    reply = _ip(struct.pack("!BBHHH", 0, 0, 0, ident, sequence_for(1, 3)), "127.0.0.1")
+    monkeypatch.setattr(route_monitor.socket, "socket", FakeIcmpSocket([(reply, ("127.0.0.1", 0))]))
+    monkeypatch.setattr(route_monitor, "ready", lambda r, w, t: (r, [], []))
+    assert route_monitor.round_socket("192.0.2.1", [3], 1, wait_ms=200) == {}

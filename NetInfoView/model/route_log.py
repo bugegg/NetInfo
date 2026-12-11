@@ -39,6 +39,8 @@ class HopStats:
     jitter_ms: float | None
     #: The latest probe: None if it was lost.
     last_ms: float | None
+    #: Lost probes a router answered for, saying the host can't be reached.
+    unreachable: int = 0
 
     @property
     def loss_percent(self) -> float:
@@ -88,12 +90,13 @@ class HopSeries:
         #: NaN for a lost probe.
         self.rtts = array("f")
         # Running totals *before* each sample (one entry longer than the
-        # samples): replies, their latency, and the change in latency from
-        # the reply before.
+        # samples): replies, their latency, the change in latency from the
+        # reply before, and routers' "unreachable" answers.
         self._replies = array("I", [0])
         self._rtt_sum = array("d", [0.0])
         self._jitter_sum = array("d", [0.0])
         self._jitter_count = array("I", [0])
+        self._unreachable = array("I", [0])
         self._last_reply: float | None = None
         #: Index of the oldest sample still kept.
         self._start = 0
@@ -101,7 +104,7 @@ class HopSeries:
     def __len__(self) -> int:
         return len(self.times) - self._start
 
-    def append(self, timestamp: float, rtt_ms: float | None) -> None:
+    def append(self, timestamp: float, rtt_ms: float | None, unreachable: bool = False) -> None:
         self.times.append(timestamp)
         self.rtts.append(math.nan if rtt_ms is None else rtt_ms)
         replies, total = self._replies[-1], self._rtt_sum[-1]
@@ -117,6 +120,7 @@ class HopSeries:
         self._rtt_sum.append(total)
         self._jitter_sum.append(jitter)
         self._jitter_count.append(jitter_count)
+        self._unreachable.append(self._unreachable[-1] + (1 if unreachable else 0))
 
     def forget_before(self, timestamp: float) -> None:
         self._start = max(self._start, bisect_left(self.times, timestamp, self._start))
@@ -124,7 +128,7 @@ class HopSeries:
         if self._start > 1024 and self._start * 2 > len(self.times):
             cut = self._start
             for values in (self.times, self.rtts, self._replies, self._rtt_sum,
-                           self._jitter_sum, self._jitter_count):
+                           self._jitter_sum, self._jitter_count, self._unreachable):
                 del values[:cut]
             self._start = 0
 
@@ -162,6 +166,7 @@ class HopSeries:
             max_ms=max(rtts) if rtts else None,
             jitter_ms=jitter / jitter_count if jitter_count else None,
             last_ms=None if last != last else last,
+            unreachable=self._unreachable[j] - self._unreachable[i],
         )
 
 
@@ -175,6 +180,10 @@ class RouteLog:
         self.addresses: dict[int, str] = {}
         self.changes: list[RouteChange] = []
         self.hop_count: int | None = None
+        #: ttl -> the router that last said the host can't be reached there.
+        self.unreachable_from: dict[int, str] = {}
+        #: The hops whose latest answer was such a router's, not a reply.
+        self._unreachable_now: set[int] = set()
         #: When the session started, and its latest round.
         self.started: float | None = None
         self.last: float | None = None
@@ -190,7 +199,14 @@ class RouteLog:
             series = self._hops.get(sample.ttl)
             if series is None:
                 series = self._hops[sample.ttl] = HopSeries()
-            series.append(sample.timestamp, sample.rtt_ms)
+            series.append(sample.timestamp, sample.rtt_ms, sample.unreachable)
+            if sample.unreachable:
+                # The router's address, not the hop's: kept apart.
+                self.unreachable_from[sample.ttl] = sample.address
+                self._unreachable_now.add(sample.ttl)
+                continue
+            if sample.rtt_ms is not None:
+                self._unreachable_now.discard(sample.ttl)
             if sample.address and sample.ttl not in self.addresses:
                 self.addresses[sample.ttl] = sample.address
         for change in result.changes:
@@ -200,7 +216,7 @@ class RouteLog:
             self.hop_count = result.hop_count
             # The host answers from its own address, whatever came first.
             for sample in result.samples:
-                if sample.ttl == result.hop_count and sample.address:
+                if sample.ttl == result.hop_count and sample.address and not sample.unreachable:
                     self.addresses[sample.ttl] = sample.address
         if self.started is None:
             self.started = result.timestamp
@@ -215,6 +231,12 @@ class RouteLog:
         if self.hop_count is not None:
             return list(range(1, self.hop_count + 1))
         return list(range(1, max(max(self.addresses, default=0), max(self._hops, default=0)) + 1))
+
+    def unreachable(self, ttl: int) -> str:
+        """The router saying the host can't be reached, if that was the
+        latest answer at `ttl` (a lost probe in between doesn't change it:
+        routers rate-limit these), else ""."""
+        return self.unreachable_from.get(ttl, "") if ttl in self._unreachable_now else ""
 
     def samples(self, ttl: int, since: float | None = None) -> list[Sample]:
         series = self._hops.get(ttl)
@@ -235,7 +257,8 @@ class RouteLog:
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS session (target TEXT, ip TEXT, started REAL, interval REAL);
-CREATE TABLE IF NOT EXISTS samples (t REAL, ttl INTEGER, address TEXT, rtt_ms REAL);
+CREATE TABLE IF NOT EXISTS samples (t REAL, ttl INTEGER, address TEXT, rtt_ms REAL,
+                                    unreachable INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS changes (t REAL, ttl INTEGER, old TEXT, new TEXT);
 """
 
@@ -264,11 +287,17 @@ class RouteLogFile:
             self._db.execute("INSERT INTO session VALUES (?, ?, ?, ?)",
                              (target, ip, time.time(), interval))
         self._db.commit()
+        #: Older logs have no unreachable column; a write adds it.
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(samples)")}
+        self._flagged = "unreachable" in columns
 
     def write(self, result: RoundResult) -> None:
+        if not self._flagged:
+            self._db.execute("ALTER TABLE samples ADD COLUMN unreachable INTEGER DEFAULT 0")
+            self._flagged = True
         self._db.executemany(
-            "INSERT INTO samples VALUES (?, ?, ?, ?)",
-            [(s.timestamp, s.ttl, s.address, s.rtt_ms) for s in result.samples],
+            "INSERT INTO samples (t, ttl, address, rtt_ms, unreachable) VALUES (?, ?, ?, ?, ?)",
+            [(s.timestamp, s.ttl, s.address, s.rtt_ms, int(s.unreachable)) for s in result.samples],
         )
         self._db.executemany(
             "INSERT INTO changes VALUES (?, ?, ?, ?)",
@@ -277,8 +306,10 @@ class RouteLogFile:
         self._db.commit()
 
     def samples(self) -> list[HopSample]:
-        rows = self._db.execute("SELECT t, ttl, address, rtt_ms FROM samples ORDER BY t, ttl")
-        return [HopSample(*row) for row in rows]
+        flag = "unreachable" if self._flagged else "0"
+        rows = self._db.execute(f"SELECT t, ttl, address, rtt_ms, {flag} FROM samples ORDER BY t, ttl")
+        return [HopSample(t, ttl, address, rtt, bool(unreachable))
+                for t, ttl, address, rtt, unreachable in rows]
 
     def changes(self) -> list[RouteChange]:
         rows = self._db.execute("SELECT t, ttl, old, new FROM changes ORDER BY t")
@@ -298,12 +329,14 @@ def export_csv(log: Path, out: Path, names: dict[str, str] | None = None) -> int
         source.close()
     with open(out, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["time", "hop", "address", "name", "rtt_ms"])
+        # "unreachable" last, so readers of the older columns still work.
+        writer.writerow(["time", "hop", "address", "name", "rtt_ms", "unreachable"])
         for s in samples:
             writer.writerow([
                 time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(s.timestamp)),
                 s.ttl, s.address, names.get(s.address, ""),
                 "" if s.rtt_ms is None else f"{s.rtt_ms:.2f}",
+                "yes" if s.unreachable else "",
             ])
     return len(samples)
 

@@ -28,13 +28,13 @@ from __future__ import annotations
 
 import errno
 import random
-import select
 import socket
 import struct
 import time
 
 from ..osinfo import IS_WINDOWS
 from .netpath import Answer
+from .waiting import ready
 
 DEFAULT_PORT = 443
 #: How long a probe waits for its answer. Under a second: the system sends
@@ -99,7 +99,7 @@ class _SocketListener:
         """ICMP packets that arrive within `wait`; returns early, maybe with
         none, as soon as a connect in `watch` completes or fails, so a host's
         SYN-ACK is timed when it comes rather than at the next poll."""
-        readable, _, _ = select.select([self._sock], list(watch), list(watch), max(0.0, wait))
+        readable, _ = ready([self._sock], watch, wait)
         if not readable:
             return []
         found = []
@@ -322,8 +322,8 @@ class TcpProber:
                    if entry[1] not in answers and entry[0] not in dead]
         if not pending:
             return
-        _, writable, failed = select.select([], pending, pending, 0)
-        for sock in set(writable) | set(failed):
+        _, done = ready((), pending, 0)
+        for sock in done:
             entry = next(e for e in sent.values() if e[0] is sock)
             _, flow, started = entry
             try:

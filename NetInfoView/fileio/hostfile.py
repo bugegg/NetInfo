@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import codecs
 import ipaddress
 import re
 from dataclasses import dataclass
@@ -26,17 +27,16 @@ MAX_RANGE_ADDRESSES = 256
 #: The most a user may raise the per-range limit to (a /8).
 MAX_RANGE_ADDRESSES_CEILING = 16_777_216
 
-#: A trailing :port, but not the colons inside an IPv6 literal.
 _HOST_LABEL = re.compile(r"^(?!-)[a-z0-9_-]{1,63}(?<!-)$", re.IGNORECASE)
 
 
 def is_valid_host(host: str) -> bool:
-    """An IP address (v4 or v6), or a host name made of valid DNS labels.
-    Something that looks numeric, like 192.168.1.300 or 10.0.0, must be a
-    real IP address."""
+    """An IPv4 address, or a host name made of valid DNS labels. Something
+    that looks numeric, like 192.168.1.300 or 10.0.0, must be a real IP
+    address. IPv6 isn't: the ping engines and the host-list format (where
+    a colon starts a port) only handle IPv4."""
     try:
-        ipaddress.ip_address(host)
-        return True
+        return ipaddress.ip_address(host).version == 4
     except ValueError:
         pass
     name = host.rstrip(".")
@@ -67,6 +67,30 @@ class ParsedHost:
 
 class HostListError(ValueError):
     """A line that cannot be used, e.g. a range over MAX_RANGE_ADDRESSES."""
+
+
+def invalid_hosts_message(parsed) -> str:
+    """"" if every host is valid, else the message to show."""
+    invalid = list(dict.fromkeys(h.host for h in parsed if not is_valid_host(h.host)))
+    if not invalid:
+        return ""
+    message = ("Not a valid IP address or host name: " + ", ".join(invalid[:5])
+               + (" …" if len(invalid) > 5 else ""))
+    return message + (" (IPv6 isn't supported)" if any(":" in h for h in invalid) else "")
+
+
+def decode_host_list(data: bytes) -> str:
+    """A host-list file's text: UTF-16 (with BOM) or UTF-8 with or without
+    a BOM, as Windows Notepad saves them, else Thai ANSI (cp874), as older
+    Notepad and Excel's "Save as Text" do on Thai Windows. Thai bytes are
+    almost never valid UTF-8, so trying UTF-8 first is safe; replacing them
+    instead would lose the descriptions for good on the next Save."""
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16", "replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp874", "replace")
 
 
 def _check_range_size(token: str, count: int, limit: int) -> None:
@@ -112,9 +136,13 @@ def parse_host_list(
             line = line[1:].strip()
             if not line:
                 continue
+            # A commented-out group header is a comment, not a host "Group:".
+            if line.casefold().startswith(GROUP_PREFIX):
+                continue
 
-        token, _, description = line.partition(" ")
-        description = description.strip()
+        # A tab, as a spreadsheet pastes, separates the description too.
+        token, *rest = line.split(None, 1)
+        description = rest[0].strip() if rest else ""
         hosts.extend(
             _expand(token, description, group, enabled, skip_first, skip_last, max_addresses)
         )
@@ -208,10 +236,12 @@ def format_host_list(entries) -> str:
     for entry in entries:
         entry_group = getattr(entry, "group", "") or ""
         if entry_group != group:
-            if entry_group:
+            # A bare "Group:" ends the one above, so an ungrouped host
+            # after a group isn't read back into it.
+            if entry_group or group:
                 if lines:
                     lines.append("")
-                lines.append(f"Group: {entry_group}")
+                lines.append(f"Group: {entry_group}".rstrip())
             group = entry_group
         token = entry.host if entry.port is None else f"{entry.host}:{entry.port}"
         prefix = "" if entry.enabled else "#"

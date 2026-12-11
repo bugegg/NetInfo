@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import ipaddress
 import os
-import select
 import socket
 import struct
 import time
@@ -28,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from ..osinfo import IS_WINDOWS
+from .waiting import ready
 
 FLOWS = 8
 MAX_HOPS = 30
@@ -126,6 +126,25 @@ def parse(data: bytes) -> tuple[int, int, int, int] | None:
     return kind, code, ident, sequence
 
 
+def answers_to(data: bytes, source: str, ip: str) -> bool:
+    """Whether a packet parse() matched is about a probe sent to `ip`: an echo
+    reply from it, or an error quoting a datagram addressed to it. Every ICMP
+    datagram socket in the process sees every reply, so another Net Path /
+    Ping Monitor window's probes (same ident and sequence) come in too."""
+    offset = _ip_header_length(data)
+    if len(data) < offset + _HEADER.size:
+        return False
+    if data[offset] == ICMP_ECHO_REPLY:
+        return source == ip
+    quoted = data[offset + 8:]
+    if not _ip_header_length(quoted):
+        return False
+    try:
+        return quoted[16:20] == socket.inet_aton(ip)
+    except OSError:
+        return False
+
+
 def probe_socket(ip: str, ttl: int, flows: list[int], wait_ms: int = WAIT_MS) -> dict[int, Answer]:
     """One probe per flow at `ttl`, all at once, over an ICMP datagram socket."""
     answers: dict[int, Answer] = {}
@@ -150,7 +169,7 @@ def probe_socket(ip: str, ttl: int, flows: list[int], wait_ms: int = WAIT_MS) ->
         deadline = time.perf_counter() + wait_ms / 1000
         while len(answers) < len(sent):
             left = deadline - time.perf_counter()
-            if left <= 0 or not select.select([sock], [], [], left)[0]:
+            if left <= 0 or not ready([sock], (), left)[0]:
                 break
             try:
                 data, (source, _) = sock.recvfrom(2048)
@@ -161,6 +180,8 @@ def probe_socket(ip: str, ttl: int, flows: list[int], wait_ms: int = WAIT_MS) ->
                 continue
             kind, code, ident, seq = parsed
             if seq != sequence or ident not in sent:
+                continue
+            if not answers_to(data, source, ip):
                 continue
             flow, started = sent[ident]
             if flow in answers:

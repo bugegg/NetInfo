@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import ipaddress
 import os
-import select
 import socket
 import struct
 import time
@@ -35,6 +34,7 @@ from .lldp_cdp import (
     _BpfProgram,
     split_bpf_buffer,
 )
+from .waiting import ready
 
 try:
     import fcntl
@@ -169,8 +169,8 @@ def _open(interface: str) -> int:
 
 
 def _frames(fd: int, wait: float) -> list[bytes]:
-    ready, _, _ = select.select([fd], [], [], max(0.0, wait))
-    if not ready:
+    readable, _ = ready([fd], (), wait)
+    if not readable:
         return []
     try:
         return split_bpf_buffer(os.read(fd, BUFFER_SIZE))
