@@ -82,12 +82,22 @@ _REAL_REGISTRATION = domain_info.check_registration
 @pytest.fixture
 def dns_server():
     """A fake recursive + authoritative DNS server for ZONE on UDP and TCP."""
-    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    udp.bind(("127.0.0.1", 0))
-    port = udp.getsockname()[1]
-    tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    tcp.bind(("127.0.0.1", port))
+    # TCP picks the port: on Windows a free UDP port can sit in a range
+    # reserved for TCP (WinError 10013 binding it). Try again if UDP has
+    # that number taken.
+    for _ in range(20):
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp.bind(("127.0.0.1", 0))
+        port = tcp.getsockname()[1]
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            udp.bind(("127.0.0.1", port))
+            break
+        except OSError:
+            udp.close()
+            tcp.close()
+    else:
+        pytest.skip("no port free for both UDP and TCP")
     tcp.listen()
 
     def answer(query: bytes) -> bytes:
