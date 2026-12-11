@@ -1011,3 +1011,26 @@ def test_all_hosts_stays_the_first_tab(window):
     # A list that isn't the same tabs is refused: nothing lost.
     window.reorder_host_tabs(["A"])
     assert window.host_tabs() == ["B", "A"]
+
+
+def test_export_button_saves_a_csv_file(window, monkeypatch, tmp_path):
+    _entries_with_statuses(window, "10.0.0.1\n10.0.0.2\n")
+    target = tmp_path / "hosts"
+    monkeypatch.setattr(
+        "NetInfoView.ui.main_window.QFileDialog.getSaveFileName",
+        lambda *args: (str(target), "CSV file (*.csv)"),
+    )
+    window._dashboard.export_button.click()
+    text = (tmp_path / "hosts.csv").read_text(encoding="utf-8-sig")
+    assert "10.0.0.1" in text and "10.0.0.2" in text
+    assert "," in text.splitlines()[0]
+
+
+def test_the_window_keeps_its_hosts_between_runs(window, tmp_path):
+    path = tmp_path / "hosts.json"
+    window.restore_saved_hosts(path)
+    _entries_with_statuses(window, "10.0.0.1\n10.0.0.2\n")
+    window.save_hosts_now()
+    window._model.set_entries([])
+    window.restore_saved_hosts(path)
+    assert [e.host for e in window._model.entries()] == ["10.0.0.1", "10.0.0.2"]

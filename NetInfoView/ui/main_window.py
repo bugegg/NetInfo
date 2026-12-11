@@ -37,7 +37,7 @@ from PyQt6.QtWidgets import (
 from .. import __version__
 from ..osinfo import IS_WINDOWS
 from ..app_update import AppUpdateError, Release, install_update, is_newer, self_update_supported
-from ..fileio import export, hostfile
+from ..fileio import export, hostfile, saved_hosts
 from ..fileio.vendor_db import VendorDB
 from ..model.columns import COLUMNS
 from ..model.history import HistoryFilterProxy, HistoryModel, HistoryRecord
@@ -109,6 +109,12 @@ class MainWindow(QMainWindow):
         QApplication.instance().installEventFilter(self._window_themer)
         snmp.set_community(settings.snmp_community)
         self._keys = itertools.count(1)
+        #: Where the host list is kept between runs; None (tests) keeps
+        #: nothing. __main__ sets it through restore_saved_hosts().
+        self.saved_hosts_path = None
+        self._save_hosts_timer = QTimer(self)
+        self._save_hosts_timer.setInterval(30_000)
+        self._save_hosts_timer.timeout.connect(self.save_hosts_now)
         self._engine: EngineThread | None = None
         self._dont_fragment_supported = self._probe_dont_fragment_support()
         self._current_file = ""
@@ -765,6 +771,23 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Save Results", f"Could not write the file:\n{exc}")
             return
         self.statusBar().showMessage(f"Saved {len(entries)} item(s) to {path}", 5000)
+
+    def export_csv(self) -> None:
+        """The Export button: save the selected rows (or every visible row)
+        as a CSV file."""
+        name = time.strftime("NetInfoView-%Y%m%d-%H%M.csv")
+        path, _ = QFileDialog.getSaveFileName(self, "Export CSV", name, "CSV file (*.csv)")
+        if not path:
+            return
+        if not path.lower().endswith(".csv"):
+            path += ".csv"
+        entries = self._selected_entries() or self._visible_entries()
+        try:
+            export.save(path, entries, export.ExportFormat.CSV)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export CSV", f"Could not write the file:\n{exc}")
+            return
+        self.statusBar().showMessage(f"Exported {len(entries)} item(s) to {path}", 5000)
 
     # -- selection helpers -------------------------------------------------
 
@@ -1888,6 +1911,26 @@ class MainWindow(QMainWindow):
 
     # -- shutdown ----------------------------------------------------------
 
+    def restore_saved_hosts(self, path) -> None:
+        """Keep the host list in `path` from now on, starting with the one
+        saved there last time (if the list is still empty)."""
+        self.saved_hosts_path = path
+        if not self._model.rowCount():
+            entries = saved_hosts.load(lambda: next(self._keys), path)
+            if entries:
+                self._model.set_entries(entries)
+                self._adopt_groups()
+                self._update_status_bar()
+        self._save_hosts_timer.start()
+
+    def save_hosts_now(self) -> None:
+        if self.saved_hosts_path is None:
+            return
+        try:
+            saved_hosts.save(self._model.entries(), self.saved_hosts_path)
+        except OSError:
+            pass  # the next save tries again
+
     def closeEvent(self, event) -> None:
         # No more app-wide theming once the window goes: its widgets are
         # torn down next, and the filter mustn't see them half-destroyed.
@@ -1939,5 +1982,7 @@ class MainWindow(QMainWindow):
         for thread in QCoreApplication.instance().findChildren(DnsCheckThread):
             thread.wait(3000)
         self._vendor_db.close()
+        self._save_hosts_timer.stop()
+        self.save_hosts_now()
         self.settings.save()
         super().closeEvent(event)

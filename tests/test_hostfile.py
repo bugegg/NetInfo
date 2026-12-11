@@ -154,7 +154,7 @@ def test_the_range_limit_can_be_raised_or_lowered():
 def test_the_range_limit_setting_is_clamped():
     from NetInfoView.settings import Settings
 
-    assert Settings().max_range_addresses == 256
+    assert Settings().max_range_addresses == 1024
     assert Settings(max_range_addresses=0).sanitised().max_range_addresses == 1
     assert Settings(max_range_addresses=10**9).sanitised().max_range_addresses == 16_777_216
 

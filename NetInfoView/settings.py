@@ -13,6 +13,9 @@ from .fileio.hostfile import MAX_RANGE_ADDRESSES as _MAX_RANGE_ADDRESSES
 from .fileio.hostfile import MAX_RANGE_ADDRESSES_CEILING as _MAX_RANGE_CEILING
 from .ping.port_scan import DEFAULT_PORTS_TEXT as _DEFAULT_PORT_SCAN_PORTS
 
+#: Set once a 256 range limit saved before 1.40 has been raised to 1024.
+_RANGE_UPGRADE_KEY = "max_range_default_1024"
+
 #: Where settings and the vendor database are stored.
 ORGANISATION = "NetInfoView"
 APPLICATION = "NetInfoView"
@@ -121,7 +124,7 @@ class Settings:
     #: Add Hosts replaces the current list rather than adding to it.
     add_hosts_replace: bool = True
     #: The largest range or CIDR block (in addresses) a host list or network
-    #: scan may expand; 256 is a /24.
+    #: scan may expand; 1024 is a /22.
     max_range_addresses: int = _MAX_RANGE_ADDRESSES
 
     def sanitised(self) -> "Settings":
@@ -169,6 +172,12 @@ class Settings:
                 setattr(loaded, field.name, _coerce(field.type, stored))
             except (TypeError, ValueError):
                 pass  # keep the default rather than fail to start
+        # 1.40 raised the default range limit from 256 to 1024: a 256 saved
+        # by an earlier release was that default, not a choice. Once only.
+        if store.value(_RANGE_UPGRADE_KEY, None) is None:
+            if loaded.max_range_addresses == 256:
+                loaded.max_range_addresses = _MAX_RANGE_ADDRESSES
+            store.setValue(_RANGE_UPGRADE_KEY, True)
         return loaded.sanitised()
 
 

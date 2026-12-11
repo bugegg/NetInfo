@@ -20,10 +20,10 @@ from dataclasses import dataclass
 
 GROUP_PREFIX = "group:"
 
-#: The most addresses one CIDR block or range may expand to (a /16). Expansion
+#: The most addresses one CIDR block or range may expand to (a /22). Expansion
 #: is linear, so a typo like 192.168.1.0/2 — on the way to typing /24 — would
 #: otherwise build a billion entries and hang the app.
-MAX_RANGE_ADDRESSES = 256
+MAX_RANGE_ADDRESSES = 1024
 #: The most a user may raise the per-range limit to (a /8).
 MAX_RANGE_ADDRESSES_CEILING = 16_777_216
 
