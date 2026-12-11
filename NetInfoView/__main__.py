@@ -107,6 +107,11 @@ def main(argv: list[str] | None = None) -> int:
         window._update_status_bar()
         break
 
+    # Last run's hosts, kept until they're deleted (unless a file was given).
+    from .fileio import saved_hosts
+
+    window.restore_saved_hosts(saved_hosts.default_path())
+
     window.show()
     if settings.start_ping_immediately and window._model.rowCount():
         window.start_pinging()

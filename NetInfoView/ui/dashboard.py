@@ -1208,9 +1208,10 @@ class Dashboard(QWidget):
         for button in (self.start_button, self.stop_button):
             heading.addWidget(button)
         heading.addSpacing(6)
-        self.export_button = self._menu_button("Export", "export", (
-            w.action_export, w.action_save_hosts, w.action_copy,
-        ), "large")
+        # Export saves a CSV file straight away: no menu.
+        self.export_button = self._tool_button("Export", "export", "exportButton")
+        self.export_button.setToolTip("Save the selected rows, or every row shown, as a CSV file")
+        self.export_button.clicked.connect(w.export_csv)
         heading.addWidget(self.export_button)
         heading.addSpacing(6)
         self.theme_switch = ThemeSwitch(w.action_dark)
@@ -2062,6 +2063,7 @@ def apply_theme(window) -> None:
         QToolButton, QPushButton {{ background: {c['surface']}; border: 1px solid {c['border']};
             border-radius: 6px; padding: 5px 9px; }}
         QToolButton#large {{ padding: 5px 26px 5px 9px; font-size: 12px; }}
+        QToolButton#exportButton {{ font-size: 12px; }}
         QToolButton:hover, QPushButton:hover {{ background: {c['hover']}; }}
         QToolButton::menu-indicator {{ image: none; width: 0; }}
         QToolButton:disabled, QPushButton:disabled {{ color: {c['muted']}; }}
