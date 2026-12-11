@@ -109,6 +109,9 @@ class Settings:
     show_history_pane: bool = True
     #: The navigation sidebar on the window's left.
     show_sidebar: bool = True
+    #: The overview's host tabs, one name a line; a tab shows the hosts whose
+    #: group is its name.
+    host_tabs: str = ""
 
     # -- add hosts dialog ----------------------------------------------------
     #: What was last entered in Add Hosts, offered again next time it opens.

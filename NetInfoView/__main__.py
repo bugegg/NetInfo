@@ -6,7 +6,7 @@ import sys
 
 from PyQt6.QtWidgets import QApplication
 
-from .fileio.hostfile import HostListError, parse_host_list
+from .fileio.hostfile import HostListError, decode_host_list, parse_host_list
 from .fileio.vendor_db import migrate_legacy_db
 from .settings import APPLICATION, ORGANISATION, Settings, migrate_legacy_settings
 
@@ -43,6 +43,15 @@ def _raise_file_descriptor_limit() -> None:
         pass
 
 
+def _report_uncaught(kind, value, tb) -> None:
+    """Print an uncaught exception and carry on. With the default
+    sys.excepthook PyQt6 calls qFatal() on one raised in a slot or a
+    QThread's run(), which aborts the whole app over one failed task."""
+    import traceback
+
+    traceback.print_exception(kind, value, tb, file=sys.stderr)
+
+
 def use_western_digits() -> None:
     """Spin boxes and other number widgets show 0-9 whatever the system's
     region: a Thai Windows locale otherwise turns port 443 into ๔๔๓. The
@@ -55,6 +64,7 @@ def use_western_digits() -> None:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
     _raise_file_descriptor_limit()
+    sys.excepthook = _report_uncaught
 
     app = QApplication(argv)
     use_western_digits()
@@ -83,14 +93,16 @@ def main(argv: list[str] | None = None) -> int:
         if path.startswith("-"):
             continue
         try:
-            with open(path, encoding="utf-8", errors="replace") as handle:
+            with open(path, "rb") as handle:
                 window._model.set_entries(
                     window._entries_from_parsed(parse_host_list(
-                        handle.read(), max_addresses=settings.max_range_addresses
-                    ))
+                        decode_host_list(handle.read()),
+                        max_addresses=settings.max_range_addresses,
+                    ), join_tab=False)
                 )
         except (OSError, HostListError):
             continue
+        window._adopt_groups()
         window._current_file = path
         window._update_status_bar()
         break

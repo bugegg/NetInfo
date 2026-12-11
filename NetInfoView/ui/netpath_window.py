@@ -109,6 +109,10 @@ class NetPathThread(QThread):
                 except TcpUnavailable as error:
                     self.failed.emit(str(error))
                     break
+                except Exception as error:  # noqa: BLE001
+                    # Escaping run() would make PyQt abort the whole app.
+                    self.failed.emit(f"Net Path stopped: {error}")
+                    break
                 finally:
                     if prober is not None:
                         prober.close()

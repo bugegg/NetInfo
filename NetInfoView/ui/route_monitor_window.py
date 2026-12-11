@@ -133,7 +133,8 @@ class Thresholds:
 
 def bubble_color(stats: HopStats, limited: bool, limits: Thresholds = Thresholds()) -> str:
     if stats.avg_ms is None:
-        return ""
+        # A router saying the host can't be reached is worse than silence.
+        return BUBBLE_BAD if stats.unreachable else ""
     loss = 0.0 if limited else stats.loss_percent
     if stats.avg_ms >= limits.crit_ms or (limits.crit_loss and loss >= limits.crit_loss):
         return BUBBLE_BAD
@@ -229,8 +230,14 @@ class ThresholdsDialog(QDialog):
         self.accept()
 
 
-def loss_text(loss: float, limited: bool = False) -> str:
-    """The packet-loss bar's label: "8.61% packet loss"."""
+def loss_text(loss: float, limited: bool = False, reported_by: str = "") -> str:
+    """The packet-loss bar's label: "8.61% packet loss", or, when a router
+    (`reported_by`) said the host can't be reached, that, so it doesn't
+    pass for plain loss."""
+    if reported_by:
+        if loss >= 100:
+            return f"Host unreachable — reported by {reported_by}"
+        return f"{loss:.2f}% packet loss (host unreachable, reported by {reported_by})"
     text = "100% packet loss (no reply)" if loss >= 100 else f"{loss:.2f}% packet loss"
     # "*" as in the PL% column, whose tooltip says what it means.
     return text + " *" if limited else text
@@ -449,7 +456,7 @@ class HopDelegate(QStyledItemDelegate):
             painter.fillRect(bar, COLUMN["loss_bar"])
             painter.setPen(COLUMN["loss_text"])
             painter.drawText(rect.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignVCenter,
-                             loss_text(loss, data["limited"]))
+                             loss_text(loss, data["limited"], data.get("reported_by", "")))
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         if data["avg"] is None:
             painter.restore()
@@ -989,6 +996,10 @@ class RouteMonitorWindow(QWidget):
         if not self.session_target:
             return
         parts = [self._warning] if self._warning else []
+        router = self.log.unreachable(self.log.hop_count) if self.log.hop_count else ""
+        if router:
+            host = self.ip or self.session_target
+            parts.append(f"{host} is unreachable: {router} reports Destination Unreachable.")
         if self.log.last is None:
             parts.append(f"Tracing the route to {self.session_target}…" if self.running
                          else "Stopped.")
@@ -1016,7 +1027,18 @@ class RouteMonitorWindow(QWidget):
         seconds = self.focus.currentData()
         return end - seconds if seconds else None
 
+    def _hop_address(self, ttl: int) -> str:
+        """The hop's address; the host's own at its hop, even while a router
+        answers for it that it can't be reached."""
+        address = self.log.addresses.get(ttl, "")
+        if not address and ttl == self.log.hop_count:
+            return self.ip
+        return address
+
     def _hop_name(self, ttl: int, address: str) -> str:
+        router = self.log.unreachable(ttl)
+        if router:
+            return f"Unreachable (from {router})"
         if ttl == self.log.hop_count and not is_address(self.session_target):
             return self.session_target
         if not address:
@@ -1045,8 +1067,9 @@ class RouteMonitorWindow(QWidget):
                     item.setTextAlignment(column, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 self.tree.addTopLevelItem(item)
             hop = stats[ttl]
-            address = self.log.addresses.get(ttl, "")
+            address = self._hop_address(ttl)
             is_limited = ttl in limited
+            unreachable = bool(self.log.unreachable(ttl))
             item.setData(HOP, TTL_ROLE, ttl)
             item.setText(HOP, str(ttl))
             item.setData(HOP, BUBBLE_ROLE, bubble_color(hop, is_limited, self.limits))
@@ -1064,6 +1087,9 @@ class RouteMonitorWindow(QWidget):
             name = self._hop_name(ttl, address)
             item.setText(NAME, name)
             item.setToolTip(NAME, name)
+            for column in (IP, NAME):
+                item.setData(column, Qt.ItemDataRole.ForegroundRole,
+                             LOSS_COLOR if unreachable else None)
             for column, value in ((AVG, hop.avg_ms), (MIN, hop.min_ms), (MAX, hop.max_ms),
                                   (JITTER, hop.jitter_ms), (CUR, hop.last_ms)):
                 item.setText(column, format_ms(value))
@@ -1071,6 +1097,7 @@ class RouteMonitorWindow(QWidget):
                 top=top, avg=hop.avg_ms, min=hop.min_ms, max=hop.max_ms, cur=hop.last_ms,
                 silent=hop.silent,
                 loss=hop.loss_percent, limited=is_limited,
+                reported_by=self.log.unreachable_from.get(ttl, "") if hop.unreachable else "",
                 warn=self.limits.warn_ms, crit=self.limits.crit_ms,
             ))
         if self.selected_ttl not in ttls and ttls:
@@ -1087,8 +1114,9 @@ class RouteMonitorWindow(QWidget):
 
         target = stats.get(self.log.hop_count) if self.log.hop_count else None
         if target is not None:
+            cur_lost = "unreachable" if self.log.unreachable(self.log.hop_count) else "lost"
             self.round_trip.setText(f"Round trip (ms)   avg {format_ms(target.avg_ms) or '-'}"
-                                    f"   cur {format_ms(target.last_ms) or 'lost'}"
+                                    f"   cur {format_ms(target.last_ms) or cur_lost}"
                                     f"   loss {target.loss_percent:.1f}%")
             count = target.sent
         else:
@@ -1131,7 +1159,7 @@ class RouteMonitorWindow(QWidget):
             self.graph.changes = []
             self.graph.set_samples([], end)
             return
-        address = self.log.addresses.get(ttl, "")
+        address = self._hop_address(ttl)
         name = self._hop_name(ttl, address)
         label = f"{name} ({address})" if name and address and name != address else (address or name)
         self.graph_title.setText(f"Hop {ttl}: {label}")

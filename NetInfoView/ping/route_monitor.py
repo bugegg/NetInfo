@@ -18,7 +18,6 @@ CHANGE_ROUNDS rounds in a row is a route change.
 
 from __future__ import annotations
 
-import select
 import socket
 import time
 from collections.abc import Callable
@@ -26,7 +25,10 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 
 from ..osinfo import IS_WINDOWS
-from .netpath import ICMP_ECHO_REPLY, ICMP_UNREACHABLE, PAYLOAD, Answer, build_probe, flow_ident, parse
+from .netpath import (
+    ICMP_ECHO_REPLY, ICMP_UNREACHABLE, PAYLOAD, Answer, answers_to, build_probe, flow_ident, parse,
+)
+from .waiting import ready
 
 MAX_HOPS = 30
 WAIT_MS = 1500
@@ -84,7 +86,7 @@ def round_socket(ip: str, ttls: list[int], round_no: int, wait_ms: int = WAIT_MS
         deadline = time.perf_counter() + wait_ms / 1000
         while len(answers) < len(sent):
             left = deadline - time.perf_counter()
-            if left <= 0 or not select.select([sock], [], [], left)[0]:
+            if left <= 0 or not ready([sock], (), left)[0]:
                 break
             try:
                 data, (source, _) = sock.recvfrom(2048)
@@ -95,6 +97,8 @@ def round_socket(ip: str, ttls: list[int], round_no: int, wait_ms: int = WAIT_MS
                 continue
             kind, _, got_ident, sequence = parsed
             if got_ident != ident or sequence not in sent:
+                continue
+            if not answers_to(data, source, ip):
                 continue
             ttl, started = sent[sequence]
             if ttl in answers:
@@ -160,8 +164,12 @@ class HopSample:
     ttl: int
     #: Who answered; "" if nobody did.
     address: str
-    #: None for a lost probe.
+    #: None for a lost probe, and for a router's "unreachable" too: that's
+    #: the router giving up on the host, not the host answering.
     rtt_ms: float | None
+    #: `address` is a router saying the host can't be reached (ICMP
+    #: Destination Unreachable), so the probe counts as lost.
+    unreachable: bool = False
 
 
 @dataclass(frozen=True)
@@ -206,6 +214,7 @@ class RouteTracker:
     def record(self, timestamp: float, answers: dict[int, Answer]) -> RoundResult:
         probed = self.hop_count or self.max_hops
         self.round += 1
+        answers = self._place_unreachable(answers)
         reached = min((t for t, a in answers.items() if t <= probed and (a.reached or a.unreachable)),
                       default=None)
         if reached is not None:
@@ -230,11 +239,36 @@ class RouteTracker:
             if answer is None:
                 result.samples.append(HopSample(timestamp, ttl, "", None))
                 continue
+            if answer.unreachable:
+                # The router's address isn't this hop's: no route change.
+                result.samples.append(HopSample(timestamp, ttl, answer.address, None, unreachable=True))
+                continue
             result.samples.append(HopSample(timestamp, ttl, answer.address, answer.rtt_ms))
             change = self._track(timestamp, ttl, answer.address)
             if change is not None:
                 result.changes.append(change)
         return result
+
+    def _place_unreachable(self, answers: dict[int, Answer]) -> dict[int, Answer]:
+        """Put a router's "host unreachable" at the hop just past that router.
+
+        Every probe past the last router ends at it, so when it gives up on
+        the host (ARP timing out) it can answer any of them, rate-limited to
+        a few: the TTL it picks says nothing about the route's length. If
+        the router already answered at hop k, the host's hop is k + 1."""
+        unreachable = sorted(t for t, a in answers.items() if a.unreachable)
+        if not unreachable:
+            return answers
+        ttl = unreachable[0]
+        answer = answers[ttl]
+        seen = [t for t, a in answers.items() if t < ttl and a.address == answer.address and not a.unreachable]
+        seen += [t for t, a in self.addresses.items() if t < ttl and a == answer.address]
+        if not seen or min(seen) + 1 >= ttl:
+            return answers
+        host_ttl = min(seen) + 1
+        placed = {t: a for t, a in answers.items() if t < host_ttl}
+        placed[host_ttl] = answer
+        return placed
 
     def _track(self, timestamp: float, ttl: int, address: str) -> RouteChange | None:
         current = self.addresses.get(ttl)

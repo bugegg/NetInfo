@@ -22,9 +22,9 @@ def test_a_flow_keeps_one_checksum_whatever_the_sequence():
     assert len(firsts) == 8
 
 
-def _ip(payload, source="10.0.0.1"):
+def _ip(payload, source="10.0.0.1", destination="192.168.1.2"):
     header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), 0, 0, 64, 1, 0,
-                         socket.inet_aton(source), socket.inet_aton("192.168.1.2"))
+                         socket.inet_aton(source), socket.inet_aton(destination))
     return header + payload
 
 
@@ -35,6 +35,51 @@ def test_parse_reads_the_quoted_probe_of_an_error():
     reply = _ip(struct.pack("!BBHHH", 0, 0, 0, 0x1234, 0xA009))
     assert netpath.parse(reply) == (0, 0, 0x1234, 0xA009)
     assert netpath.parse(b"\x45" + b"\x00" * 5) is None
+
+
+def test_answers_to_tells_replies_about_other_hosts_apart():
+    probe = netpath.build_probe(0x1234, 0xA003, 2)
+    exceeded = _ip(struct.pack("!BBHI", 11, 0, 0, 0) + _ip(probe, "192.168.1.2", "192.0.2.1")[:28])
+    assert netpath.answers_to(exceeded, "10.0.0.1", "192.0.2.1")
+    assert not netpath.answers_to(exceeded, "10.0.0.1", "198.51.100.7")
+    reply = _ip(struct.pack("!BBHHH", 0, 0, 0, 0x1234, 0xA009), "127.0.0.1")
+    assert netpath.answers_to(reply, "127.0.0.1", "127.0.0.1")
+    assert not netpath.answers_to(reply, "127.0.0.1", "192.0.2.1")
+
+
+class FakeIcmpSocket:
+    """An ICMP datagram socket that hands back the given packets."""
+
+    def __init__(self, packets):
+        self.packets = list(packets)
+
+    def __call__(self, *args):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def setsockopt(self, *args):
+        pass
+
+    def sendto(self, data, address):
+        pass
+
+    def recvfrom(self, size):
+        if not self.packets:
+            raise OSError("no more")
+        return self.packets.pop(0)
+
+
+def test_probe_socket_ignores_replies_to_another_windows_probes(monkeypatch):
+    ident = netpath.flow_ident(0)
+    reply = _ip(struct.pack("!BBHHH", 0, 0, 0, ident, netpath._SEQUENCE_BASE + 3), "127.0.0.1")
+    monkeypatch.setattr(netpath.socket, "socket", FakeIcmpSocket([(reply, ("127.0.0.1", 0))]))
+    monkeypatch.setattr(netpath, "ready", lambda r, w, t: (r, [], []))
+    assert netpath.probe_socket("192.0.2.1", 3, [0], wait_ms=200) == {}
 
 
 # Two routes that split after hop 1 and join again at hop 3; hop 2 of the

@@ -92,3 +92,12 @@ def test_xml_escapes_special_characters():
 def test_every_format_renders_an_empty_list():
     for fmt in ExportFormat:
         assert isinstance(render([], fmt, COLUMNS), str)
+
+
+def test_csv_and_tab_files_start_with_a_bom_for_excel(entries, tmp_path):
+    from NetInfoView.fileio.export import save
+
+    for fmt, has_bom in ((ExportFormat.CSV, True), (ExportFormat.TAB, True), (ExportFormat.XML, False)):
+        path = tmp_path / f"out.{fmt.extension}"
+        save(str(path), entries, fmt, COLUMNS)
+        assert path.read_bytes().startswith(b"\xef\xbb\xbf") == has_bom, fmt

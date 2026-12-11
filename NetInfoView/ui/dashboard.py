@@ -13,14 +13,15 @@ from datetime import datetime
 
 from PyQt6.QtCore import (
     QEasingCurve, QEvent, QObject, QPointF, QPropertyAnimation, QRectF, QSize, QSysInfo, Qt, QTimer, pyqtProperty,
+    pyqtSignal,
 )
 from PyQt6.QtGui import (
-    QAction, QColor, QCursor, QFont, QFontInfo, QGuiApplication, QKeySequence, QPainter, QPainterPath, QPalette,
+    QAction, QColor, QCursor, QFont, QFontInfo, QFontMetrics, QGuiApplication, QKeySequence, QPainter, QPainterPath, QPalette,
     QPen,
 )
 from PyQt6.QtWidgets import (
-    QAbstractButton, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton,
-    QScrollArea, QSizePolicy, QSpacerItem, QSplitter, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTabWidget,
+    QAbstractButton, QApplication, QComboBox, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton,
+    QScrollArea, QSizePolicy, QSpacerItem, QSplitter, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTabBar, QTabWidget,
     QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
@@ -666,6 +667,279 @@ def follow_action(button: QToolButton, action: QAction) -> None:
     sync()
 
 
+class HostTabStrip(QWidget):
+    """The row the host tabs sit in: draws the grid's top edge along its
+    foot, which the open tab breaks to join the grid."""
+
+    def __init__(self, colors) -> None:
+        super().__init__()
+        self._colors = colors
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.fillRect(QRectF(0, self.height() - 1, self.width(), 1), QColor(self._colors()["border"]))
+        painter.end()
+
+
+class HostTabBar(QTabBar):
+    """The overview's host tabs as folder tabs: a name and a count badge
+    each; the open one white and joined to the grid below, with a blue
+    edge along its top. Tabs can be dragged into a new order; All hosts
+    stays first."""
+
+    #: A drag has put the tabs in a new order.
+    reordered = pyqtSignal()
+
+    GAP = 4  # between tabs
+    PAD = 12  # inside a tab, left and right
+    CLOSE = 16  # the × button's square
+    CLOSE_GAP = 4
+    RADIUS = 7
+    HEIGHT = 34
+
+    def __init__(self, colors) -> None:
+        super().__init__()
+        self._colors = colors
+        #: Tab index -> how many hosts it holds.
+        self.counts: dict[int, int] = {}
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        # The drag is done here, not by QTabBar's movable mode, which moves
+        # tabs only in its own painting: this bar paints itself, so the
+        # dragged tab follows the mouse and the others slide aside.
+        #: (where the press was, index of the tab pressed); None when not pressed.
+        self._press: tuple[float, int] | None = None
+        #: Index of the tab being dragged, and how far it is from its place.
+        self._dragging = -1
+        self._drag_dx = 0.0
+        self._moved = False
+        #: Tab index -> how far it's drawn from its place while it slides home.
+        self._slide: dict[int, float] = {}
+        self._slide_timer = QTimer(self)
+        self._slide_timer.setInterval(16)
+        self._slide_timer.timeout.connect(self._step_slide)
+        self.tabMoved.connect(self._tab_moved)
+
+    def _tab_moved(self, start: int, end: int) -> None:
+        """Keep each tab's count and slide with it when it moves."""
+        for values in (self.counts, self._slide):
+            order = [values.get(i, 0) for i in range(self.count())]
+            order.insert(end, order.pop(start))
+            values.clear()
+            values.update((i, v) for i, v in enumerate(order) if v)
+        self._moved = True
+
+    def _step_slide(self) -> None:
+        """Ease every sliding tab towards its place."""
+        for index, dx in list(self._slide.items()):
+            dx *= 0.7
+            if abs(dx) < 0.5:
+                del self._slide[index]
+            else:
+                self._slide[index] = dx
+        if not self._slide:
+            self._slide_timer.stop()
+        self.update()
+
+    def _start_slide(self, index: int, dx: float) -> None:
+        self._slide[index] = self._slide.get(index, 0.0) + dx
+        self._slide_timer.start()
+
+    def _fonts(self, selected: bool) -> tuple[QFont, QFont]:
+        name = QFont(self.font())
+        name.setPixelSize(13)
+        name.setWeight(QFont.Weight.DemiBold if selected else QFont.Weight.Medium)
+        badge = QFont(self.font())
+        badge.setPixelSize(11)
+        badge.setWeight(QFont.Weight.DemiBold)
+        return name, badge
+
+    def _badge_width(self, index: int, font: QFont) -> int:
+        return max(20, QFontMetrics(font).horizontalAdvance(str(self.counts.get(index, 0))) + 12)
+
+    def tabSizeHint(self, index: int) -> QSize:
+        name, badge = self._fonts(True)
+        width = (QFontMetrics(name).horizontalAdvance(self.tabText(index)) + 6
+                 + self._badge_width(index, badge))
+        if self.closable(index):
+            width += self.CLOSE_GAP + self.CLOSE
+        return QSize(width + 2 * self.PAD + self.GAP, self.HEIGHT)
+
+    def closable(self, index: int) -> bool:
+        """Every tab but All hosts (the first) has a ×."""
+        return index > 0
+
+    def _tab_rect(self, index: int) -> QRectF:
+        tab = QRectF(self.tabRect(index)).adjusted(0.5, 4.5, -self.GAP - 0.5, 0)
+        tab.translate(self._drag_dx if index == self._dragging else self._slide.get(index, 0.0), 0)
+        if index == self.currentIndex():
+            tab.setTop(tab.top() - 2)
+        return tab
+
+    def close_rect(self, index: int) -> QRectF:
+        tab = self._tab_rect(index)
+        middle = tab.top() + (self.height() - 1 - tab.top()) / 2 + 1
+        return QRectF(tab.right() - self.PAD + 4 - self.CLOSE, middle - self.CLOSE / 2,
+                      self.CLOSE, self.CLOSE)
+
+    def _close_at(self, pos) -> int:
+        index = self.tabAt(pos)
+        if index >= 0 and self.closable(index) and self.close_rect(index).adjusted(-2, -2, 2, 2).contains(QPointF(pos)):
+            return index
+        return -1
+
+    def mousePressEvent(self, event) -> None:
+        index = self._close_at(event.position().toPoint())
+        if index >= 0 and event.button() == Qt.MouseButton.LeftButton:
+            self.tabCloseRequested.emit(index)
+            return
+        index = self.tabAt(event.position().toPoint())
+        # All hosts can't be picked up.
+        if event.button() == Qt.MouseButton.LeftButton and index > 0:
+            self._press = (event.position().x(), index)
+        self._moved = False
+        super().mousePressEvent(event)
+
+    def _drag_to(self, x: float) -> None:
+        """Draw the dragged tab under the mouse, and move it past each
+        neighbour whose middle it crosses; that one slides into the gap."""
+        index = self._dragging
+        place = QRectF(self.tabRect(index))
+        # Keep it between All hosts and the end of the row.
+        low = self.tabRect(1).left() - place.left()
+        high = self.tabRect(self.count() - 1).right() - place.right()
+        self._drag_dx = min(max(x - self._press[0], low), high)
+        left = place.left() + self._drag_dx
+        while index + 1 < self.count() and left + place.width() > self.tabRect(index + 1).center().x():
+            self._swap(index, index + 1)
+            index += 1
+            place = QRectF(self.tabRect(index))
+            left = place.left() + self._drag_dx
+        while index - 1 >= 1 and left < self.tabRect(index - 1).center().x():
+            self._swap(index, index - 1)
+            index -= 1
+            place = QRectF(self.tabRect(index))
+            left = place.left() + self._drag_dx
+        self.update()
+
+    def _swap(self, index: int, other: int) -> None:
+        """Move the dragged tab from `index` to `other`, keeping it where it's
+        drawn and sliding `other` across the dragged tab's width."""
+        before = self.tabRect(index).left()
+        width = self.tabRect(index).width()
+        self.moveTab(index, other)
+        shift = self.tabRect(other).left() - before
+        self._press = (self._press[0] + shift, other)
+        self._drag_dx -= shift
+        self._dragging = other
+        self._start_slide(index, width if other > index else -width)
+
+    def minimumTabSizeHint(self, index: int) -> QSize:
+        return self.tabSizeHint(index)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._press is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            x = event.position().x()
+            if self._dragging < 0 and abs(x - self._press[0]) >= QApplication.startDragDistance():
+                self._dragging = self._press[1]
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            if self._dragging >= 0:
+                self._drag_to(x)
+                return
+        super().mouseMoveEvent(event)
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        dropped = self._dragging
+        if dropped >= 0:
+            # Glide from where it was dropped into its place.
+            self._start_slide(dropped, self._drag_dx)
+            self.unsetCursor()
+        else:
+            super().mouseReleaseEvent(event)
+        self._press, self._dragging, self._drag_dx = None, -1, 0.0
+        if self._moved:
+            # Saved before the tab opens: opening rebuilds the tabs from the
+            # saved order.
+            self._moved = False
+            self.reordered.emit()
+        if dropped >= 0:
+            # Open it. Not QTabBar's own release: where the style selects on
+            # release (macOS), it would open whichever tab now sits where
+            # the press was.
+            self.setCurrentIndex(dropped)
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        self.update()
+
+    def _shape(self, rect: QRectF, bottom: float) -> QPainterPath:
+        r = self.RADIUS
+        path = QPainterPath()
+        path.moveTo(rect.left(), bottom)
+        path.lineTo(rect.left(), rect.top() + r)
+        path.quadTo(rect.left(), rect.top(), rect.left() + r, rect.top())
+        path.lineTo(rect.right() - r, rect.top())
+        path.quadTo(rect.right(), rect.top(), rect.right(), rect.top() + r)
+        path.lineTo(rect.right(), bottom)
+        return path
+
+    def paintEvent(self, event) -> None:
+        c = self._colors()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        hovered = self.tabAt(self.mapFromGlobal(QCursor.pos()))
+        foot = self.height() - 1  # where the strip draws the grid's edge
+        current = self.currentIndex()
+        # The open tab last, over its neighbours' edges.
+        for index in sorted(range(self.count()), key=lambda i: (i == self._dragging, i == current)):
+            selected = index == current
+            tab = self._tab_rect(index)
+            fill = c["surface"] if selected else (c["hover"] if index == hovered else c["sidebar"])
+            painter.setPen(QPen(QColor(c["border"]), 1))
+            painter.setBrush(QColor(fill))
+            painter.drawPath(self._shape(tab, foot + (1 if selected else 0)))
+            if selected:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.fillRect(QRectF(tab.left() + 0.5, foot - 0.5, tab.width() - 1, 2),
+                                 QColor(c["surface"]))  # open onto the grid
+                painter.setBrush(QColor(BLUE))
+                painter.drawRoundedRect(QRectF(tab.left() + 2, tab.top(), tab.width() - 4, 2.5), 1.2, 1.2)
+            name_font, badge_font = self._fonts(selected)
+            text = self.tabText(index)
+            text_width = QFontMetrics(name_font).horizontalAdvance(text)
+            middle = tab.top() + (foot - tab.top()) / 2 + 1
+            x = tab.left() + self.PAD
+            painter.setFont(name_font)
+            painter.setPen(QColor(c["ink"] if selected or index == hovered else c["muted"]))
+            painter.drawText(QRectF(x, middle - 10, text_width + 2, 20),
+                             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+            badge = QRectF(x + text_width + 6, middle - 9, self._badge_width(index, badge_font), 18)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(c["fill"] if selected else c["border"]))
+            painter.drawRoundedRect(badge, 9, 9)
+            painter.setFont(badge_font)
+            painter.setPen(QColor(BLUE if selected else c["muted"]))
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, str(self.counts.get(index, 0)))
+            if self.closable(index) and (selected or index == hovered):
+                self._paint_close(painter, index, c)
+        painter.end()
+
+    def _paint_close(self, painter: QPainter, index: int, c: dict[str, str]) -> None:
+        box = self.close_rect(index)
+        over = self._close_at(self.mapFromGlobal(QCursor.pos())) == index
+        if over:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(c["border"]))
+            painter.drawRoundedRect(box, 4, 4)
+        pen = QPen(QColor(c["ink"] if over else c["muted"]), 1.4)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        cross = box.adjusted(4.5, 4.5, -4.5, -4.5)
+        painter.drawLine(cross.topLeft(), cross.bottomRight())
+        painter.drawLine(cross.topRight(), cross.bottomLeft())
+
+
 class Dashboard(QWidget):
     def __init__(self, window, interfaces=()):
         super().__init__()
@@ -691,6 +965,14 @@ class Dashboard(QWidget):
         # The table and the inspector share MainWindow's splitter, so the
         # Show Lower Pane setting still hides the whole lower half.
         splitter = window._splitter
+        # The tabs sit on the grid, the open one joined to it.
+        pane = QWidget()
+        pane_layout = QVBoxLayout(pane)
+        pane_layout.setContentsMargins(0, 0, 0, 0)
+        pane_layout.setSpacing(0)
+        splitter.replaceWidget(0, pane)
+        pane_layout.addWidget(self._build_host_tabs())
+        pane_layout.addWidget(window._table, 1)
         while splitter.count() > 1:
             splitter.widget(1).setParent(None)
         splitter.addWidget(self.inspector)
@@ -1056,6 +1338,123 @@ class Dashboard(QWidget):
         filters.addWidget(columns)
         return filters
 
+    # -- host tabs -----------------------------------------------------------
+
+    ALL_HOSTS = "All hosts"
+
+    def _build_host_tabs(self) -> QWidget:
+        """Folder tabs on top of the grid: All hosts, then one per named
+        group. Double-click a tab to rename it; right-click for Rename and
+        Delete."""
+        colors = lambda: theme_colors(self.window.settings.dark_background)  # noqa: E731
+        strip = self.host_tab_strip = HostTabStrip(colors)
+        row = QHBoxLayout(strip)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        bar = self.host_tab_bar = HostTabBar(colors)
+        bar.setDrawBase(False)
+        bar.setExpanding(False)
+        bar.setUsesScrollButtons(True)
+        bar.setElideMode(Qt.TextElideMode.ElideRight)
+        bar.currentChanged.connect(self._host_tab_changed)
+        bar.tabBarDoubleClicked.connect(self._rename_host_tab)
+        bar.tabCloseRequested.connect(self._delete_host_tab)
+        bar.reordered.connect(self._host_tabs_reordered)
+        bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        bar.customContextMenuRequested.connect(self._host_tab_menu)
+        add = self.add_tab_button = QToolButton()
+        add.setObjectName("addTab")
+        add.setAutoRaise(True)
+        add.setToolTip("New tab")
+        add.clicked.connect(self._new_host_tab)
+        self._icon(add, "plus")
+        row.addWidget(bar, 0, Qt.AlignmentFlag.AlignBottom)
+        row.addWidget(add, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addStretch(1)
+        strip.setFixedHeight(HostTabBar.HEIGHT)
+        self._filling_tabs = False
+        self.refresh_tabs()
+        return strip
+
+    def refresh_tabs(self) -> None:
+        """Rebuild the tabs from the window's tab names and open tab."""
+        w = self.window
+        bar = self.host_tab_bar
+        names = [None] + w.host_tabs()
+        counts: dict[str, int] = {}
+        for entry in w._model.entries():
+            counts[entry.group] = counts.get(entry.group, 0) + 1
+        self._filling_tabs = True
+        try:
+            while bar.count() > len(names):
+                bar.removeTab(bar.count() - 1)
+            for index, name in enumerate(names):
+                text = self.ALL_HOSTS if name is None else name
+                count = w._model.rowCount() if name is None else counts.get(name, 0)
+                if index >= bar.count():
+                    bar.addTab(text)
+                elif bar.tabText(index) != text:
+                    bar.setTabText(index, text)
+                bar.counts[index] = count
+
+                bar.setTabData(index, name)
+                bar.setTabToolTip(index, "Every host" if name is None else
+                                  f"{name}: double-click to rename, right-click for more")
+            current = names.index(w._proxy.group) if w._proxy.group in names else 0
+            bar.setCurrentIndex(current)
+            bar.updateGeometry()
+            bar.update()
+        finally:
+            self._filling_tabs = False
+
+    def _host_tabs_reordered(self) -> None:
+        bar = self.host_tab_bar
+        self.window.reorder_host_tabs([bar.tabData(i) for i in range(bar.count()) if bar.tabData(i) is not None])
+
+    def _host_tab_changed(self, index: int) -> None:
+        # A drag moving the open tab changes its index, not which tab is open.
+        if not self._filling_tabs and index >= 0 and self.host_tab_bar.tabData(index) != self.window._proxy.group:
+            self.window.show_host_tab(self.host_tab_bar.tabData(index))
+
+    def _ask_tab_name(self, title: str, name: str = "") -> str | None:
+        text, ok = QInputDialog.getText(self.window, title, "Tab name:", QLineEdit.EchoMode.Normal, name)
+        return text if ok else None
+
+    def _new_host_tab(self) -> str:
+        """+: a tab with a default name, opened; double-click to rename it."""
+        name = self.window.next_tab_name()
+        self.window.add_host_tab(name)
+        return name
+
+    def _rename_host_tab(self, index: int) -> None:
+        old = self.host_tab_bar.tabData(index) if index >= 0 else None
+        if old is None:
+            return
+        name = self._ask_tab_name("Rename Tab", old)
+        while name is not None:
+            error = self.window.rename_host_tab(old, name)
+            if not error:
+                return
+            QMessageBox.warning(self.window, "Rename Tab", error)
+            name = self._ask_tab_name("Rename Tab", name)
+
+    def _delete_host_tab(self, index: int) -> None:
+        name = self.host_tab_bar.tabData(index)
+        if name is None:
+            return
+        self.window.remove_host_tab(name)
+
+    def _host_tab_menu(self, pos) -> None:
+        index = self.host_tab_bar.tabAt(pos)
+        menu = QMenu(self)
+        if index > 0:
+            menu.addAction("Rename…", lambda: self._rename_host_tab(index))
+            menu.addAction("Delete Tab", lambda: self._delete_host_tab(index)).setToolTip(
+                "Removes the tab and its hosts")
+            menu.addSeparator()
+        menu.addAction("New Tab", self._new_host_tab)
+        menu.exec(self.host_tab_bar.mapToGlobal(pos))
+
     def _setup_grid(self) -> None:
         w = self.window
         table = w._table
@@ -1382,6 +1781,8 @@ class Dashboard(QWidget):
     def refresh(self, *_):
         w = self.window
         entries = w._model.entries()
+        if w._proxy.group is not None:  # the summary counts the open tab
+            entries = [e for e in entries if e.group == w._proxy.group]
         online = sum(e.is_up for e in entries)
         offline = sum(e.last_status is not None and not e.is_up for e in entries)
         rtts = [e.last_rtt_ms for e in entries
@@ -1390,6 +1791,7 @@ class Dashboard(QWidget):
                   f"{sum(rtts) / len(rtts):.0f} ms" if rtts else "—")
         for widget, value in zip(self.stats, values):
             widget.setText(value)
+        self.refresh_tabs()  # the tabs' host counts
         self.stats[0].setToolTip(f"{len(entries) - online - offline} not pinged yet")
 
         subtitle, ip = self._network_text()
@@ -1691,6 +2093,8 @@ def apply_theme(window) -> None:
         QTableView {{ background: {c['surface']}; color: {c['ink']}; border: 1px solid {c['border']};
             border-radius: 8px; selection-background-color: {c['select']};
             selection-color: {c['selected_ink']}; outline: 0; font-size: 12px; }}
+        QTableView#hostGrid {{ border-top: none; border-top-left-radius: 0;
+            border-top-right-radius: 0; }}
         QTableView#historyGrid {{ border: none; font-size: 12px; }}
         QTableView::item {{ padding: 0 8px; border-bottom: 1px solid {c['border']}; }}
         QTableView::item:selected {{ background: {c['select']}; color: {c['selected_ink']}; }}
@@ -1705,6 +2109,9 @@ def apply_theme(window) -> None:
             background: transparent; color: {c['ink']}; font-size: 12px; }}
         QTabBar::tab:hover {{ background: {c['hover']}; }}
         QTabBar::tab:selected {{ background: {BLUE}; color: white; }}
+        QToolButton#addTab {{ background: transparent; border: none; border-radius: 6px;
+            padding: 3px; margin-bottom: 2px; }}
+        QToolButton#addTab:hover {{ background: {c['hover']}; }}
         QSplitter::handle {{ background: {c['bg']}; }}
         QSplitter::handle:vertical {{ height: 6px; }}
         QSplitter::handle:vertical:hover {{ background: {c['border']}; }}

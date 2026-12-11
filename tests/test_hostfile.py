@@ -161,7 +161,48 @@ def test_the_range_limit_setting_is_clamped():
 
 def test_is_valid_host():
     from NetInfoView.fileio.hostfile import is_valid_host
-    for good in ("192.168.1.1", "::1", "fe80::1%en0", "google.com", "router", "printer.local"):
+    for good in ("192.168.1.1", "google.com", "router", "printer.local"):
         assert is_valid_host(good), good
-    for bad in ("192.168.1.300", "10.0.0", "1.2.3.4.5", "bad_host!", "-x.com", "a..b", ""):
+    for bad in ("192.168.1.300", "10.0.0", "1.2.3.4.5", "bad_host!", "-x.com", "a..b", "",
+                "::1", "fe80::1%en0", "2001:db8::1"):
         assert not is_valid_host(bad), bad
+
+
+def test_invalid_hosts_message():
+    from NetInfoView.fileio.hostfile import invalid_hosts_message
+    assert invalid_hosts_message(parse_host_list("10.0.0.1\nrouter")) == ""
+    assert invalid_hosts_message(parse_host_list("bad_host!\n10.0.0.1\nbad_host!")) == (
+        "Not a valid IP address or host name: bad_host!")
+    assert invalid_hosts_message(parse_host_list("::1")).endswith("(IPv6 isn't supported)")
+
+
+def test_decode_host_list_reads_what_notepad_saves():
+    from NetInfoView.fileio.hostfile import decode_host_list
+    text = "Group: A\n10.0.0.1\n"
+    utf16_be = ("\ufeff" + text).encode("utf-16-be")
+    for data in (text.encode("utf-8-sig"), text.encode("utf-16"), utf16_be):
+        (host,) = parse_host_list(decode_host_list(data))
+        assert (host.host, host.group) == ("10.0.0.1", "A")
+    thai = "Group: สำนักงาน\n10.0.0.1 เราเตอร์\n"
+    assert decode_host_list(thai.encode("utf-8")) == thai
+
+
+def test_a_tab_separates_the_description():
+    on, off = parse_host_list("192.168.1.1\tRouter\n#10.0.0.1\t\tOff")
+    assert (on.host, on.description, on.enabled) == ("192.168.1.1", "Router", True)
+    assert (off.host, off.description, off.enabled) == ("10.0.0.1", "Off", False)
+
+
+def test_a_commented_out_group_header_is_skipped():
+    (host,) = parse_host_list("#Group: X\n10.0.0.1")
+    assert (host.host, host.group) == ("10.0.0.1", "")
+
+
+def test_decode_host_list_reads_thai_ansi():
+    from NetInfoView.fileio.hostfile import decode_host_list
+
+    (host,) = parse_host_list(decode_host_list("10.0.0.1 เราเตอร์ชั้น 2\n".encode("cp874")))
+    assert (host.host, host.description) == ("10.0.0.1", "เราเตอร์ชั้น 2")
+    # UTF-8 Thai is still read as UTF-8, not as cp874.
+    (host,) = parse_host_list(decode_host_list("10.0.0.1 เราเตอร์\n".encode("utf-8")))
+    assert host.description == "เราเตอร์"

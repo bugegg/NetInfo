@@ -229,8 +229,8 @@ def test_window_draws_the_panel_and_shows_a_clicked_port(qapp, agent):
     assert w.title.text() == "HQ-3F-SW02 · C9200-48P"
     assert w.subtitle.text() == "127.0.0.1 · Front panel · Serial FOC1234X0AB"
     counts = {state: card.count.text() for state, card in w.stats.items()}
-    assert counts == {sp.CONNECTED: "2", sp.UPLINK: "1", sp.ERROR: "0", sp.NOT_CONNECTED: "10",
-                      sp.DISABLED: "1"}  # Gi1/0/3's old errors don't make it red
+    assert counts == {sp.CONNECTED: "2", sp.UPLINK: "1", sp.ERROR: "0", sp.STORM: "0",
+                      sp.NOT_CONNECTED: "10", sp.DISABLED: "1"}  # Gi1/0/3's old errors don't make it red
     port = next(p for p in w.info.ports if p.name == "Gi1/0/2")
     rect = next(r for r, p in w.panel._rects if p is port)
     from PyQt6.QtCore import QPointF, Qt
@@ -520,6 +520,57 @@ def test_poll_status_reads_links_and_counters(agent):
     assert statuses[2] == sp.PortStatus(admin_up=True, oper_up=True, in_octets=1000, out_octets=5000)
     assert statuses[7].admin_up is False and statuses[1].oper_up is False
     assert sp.poll_status("127.0.0.1", "wrong", sp.VERSION_2C, 0.2, agent["port"]) == {}
+
+
+def test_poll_status_reads_broadcasts(agent):
+    agent["mib"][sp.IF_HC_IN_BROADCAST + (2,)] = _i(4200, 0x46)
+    statuses = sp.poll_status("127.0.0.1", "s3cret", sp.VERSION_2C, 0.3, agent["port"])
+    assert statuses[2].in_broadcast == 4200 and statuses[3].in_broadcast is None
+    assert sp.packet_rate(1000, 6000, 5) == 1000
+    assert sp.packet_rate(6000, 1000, 5) is None and sp.packet_rate(None, 1, 5) is None
+
+
+def test_a_broadcast_storm_turns_a_port_amber_for_a_while(qapp, agent, monkeypatch):
+    from NetInfoView.ui import switch_panel_window as spw
+    clock = [100.0]
+    monkeypatch.setattr(spw.time, "monotonic", lambda: clock[0])
+    w = spw.SwitchPanelWindow("127.0.0.1")
+    w.show_info(_fetch(agent))
+
+    def poll(broadcasts):
+        w.apply_status({2: sp.PortStatus(True, True, 0, 0, 0, 0, broadcasts)})
+
+    port = next(p for p in w.info.ports if p.if_index == 2)
+    poll(0)
+    clock[0] += 5
+    poll(50)  # 10 a second: normal
+    assert port.state == sp.CONNECTED
+    w.panel.select(port)
+    assert w.detail_rows()["Broadcast"] == "10 packets/s in"
+    clock[0] += 5
+    poll(50 + 5 * 3000)  # 3,000 a second: a storm
+    assert port.state == sp.STORM and w.stats[sp.STORM].count.text() == "1"
+    assert w.detail_rows()["Broadcast"] == "3,000 packets/s in · storm"
+    assert "Broadcast storm: 3,000 broadcasts/s" in w._tooltip(port)
+    w.show_info(_fetch(agent))  # the minute's re-read keeps it marked
+    port = next(p for p in w.info.ports if p.if_index == 2)
+    assert port.state == sp.STORM
+    clock[0] += 5
+    poll(50 + 5 * 3000 + 50)  # calm again, but held a while
+    assert port.state == sp.STORM
+    clock[0] += spw.STORM_HOLD_SECONDS
+    poll(50 + 5 * 3000 + 100)
+    assert port.state == sp.CONNECTED
+    w.close()
+
+
+def test_errors_outrank_a_storm_and_a_down_port_is_no_storm():
+    port = sp.PortInfo(if_index=1, name="Gi1/0/1", oper_up=True, broadcast_storm=True)
+    assert port.state == sp.STORM
+    port.errors_rising = True
+    assert port.state == sp.ERROR
+    port.errors_rising, port.oper_up = False, False
+    assert port.state == sp.NOT_CONNECTED
 
 
 def test_traffic_rate_and_format():
@@ -1104,3 +1155,208 @@ def test_port_channel_members_from_traffic_counters(agent):
     assert ports["Gi1/0/11"].lag == ports["Gi1/0/12"].lag == "AggregatePort1"
     assert ports["Te1/1/1"].lag == ""
     assert [(lag.name, lag.members) for lag in info.lags] == [("AggregatePort1", ["Gi1/0/11", "Gi1/0/12"])]
+
+
+def test_neighbors_from_lldp(agent):
+    agent["mib"][sp.LLDP_REM_SYS_DESC + (0, 49, 1)] = _s("Cisco IOS  Software, C9300")
+    info = _fetch(agent)
+    assert [(n.port, n.name, n.remote_port, n.ip, n.platform, n.protocol)
+            for n in info.neighbors] == [
+        ("Te1/1/1", "core-sw1", "Te1/0/48", "10.0.0.1", "Cisco IOS Software, C9300", "LLDP")]
+
+
+def test_neighbors_from_cdp_and_lldp_merge(agent):
+    agent["mib"] = switch_mib(cisco=True)
+    agent["mib"][sp.CDP_PLATFORM + (49, 1)] = _s("cisco WS-C3850")
+    agent["mib"][sp.CDP_DEVICE_ID + (49, 2)] = _s("ap-lobby")
+    agent["mib"][sp.CDP_ADDRESS + (49, 2)] = (OCTET, bytes([10, 0, 0, 9]))
+    agent["mib"][sp.LLDP_LOC_PORT_DESC + (49,)] = _s("Te1/1/1")
+    agent["mib"][sp.LLDP_REM_SYS_NAME + (0, 49, 1)] = _s("core-sw1")
+    info = _fetch(agent)
+    assert [(n.name, n.ip, n.protocol) for n in info.neighbors] == [
+        ("core-sw1", "10.0.0.1", "LLDP, CDP"), ("ap-lobby", "10.0.0.9", "CDP")]
+
+
+def test_neighbor_table_in_the_panel(qapp, agent, monkeypatch):
+    from NetInfoView.ui import switch_panel_window as spw
+    monkeypatch.setattr(spw.SwitchPanelWindow, "_sample_graph", lambda self: None)
+    w = spw.SwitchPanelWindow("127.0.0.1")
+    w.show_info(_fetch(agent))
+    model = w.neighbor_model
+    assert model.rowCount() == 1
+    assert [model.item(0, c).text() for c in range(1, 7)] == [
+        "Te1/1/1", "core-sw1", "Te1/0/48", "10.0.0.1", "—", "LLDP"]
+    w.neighbor_search.setText("nothing like it")
+    assert w.neighbor_count.text() == "0 / 1"
+    w.neighbor_search.setText("")
+    w._neighbor_clicked(w.neighbor_proxy.index(0, 2))
+    assert w.panel.current.name == "Te1/1/1"
+    w.close()
+
+
+def _neighbor_tables(lldp=(), cdp=()):
+    """Tables for one port, Gi1/0/5, with LLDP (name, ip) and CDP (name, ip)
+    neighbours on it."""
+    t = sp.Tables()
+    t.if_name = {(5,): _s("Gi1/0/5")}
+    t.if_type = {(5,): (ber.INTEGER, b"\x06")}
+    for remote, (name, ip) in enumerate(lldp, 1):
+        t.lldp_rem_sys_name[(0, 5, remote)] = _s(name)
+        t.lldp_rem_man_addr[(0, 5, remote, 1, 4, *map(int, ip.split(".")))] = _s("")
+    for remote, (name, ip) in enumerate(cdp, 1):
+        t.cdp_device_id[(5, remote)] = _s(name)
+        t.cdp_device_port[(5, remote)] = _s("Gi0")
+        t.cdp_address[(5, remote)] = (OCTET, bytes(map(int, ip.split("."))))
+    sp.build_ports(t)
+    return [(n.name, n.ip, n.protocol) for n in t.neighbors]
+
+
+def test_two_cdp_neighbors_on_one_port_stay_two():
+    assert _neighbor_tables(cdp=[("AP-Lobby.corp.local", "10.0.0.1"),
+                                 ("AP-Lobby(FOC123)", "10.0.0.2")]) == [
+        ("AP-Lobby.corp.local", "10.0.0.1", "CDP"), ("AP-Lobby(FOC123)", "10.0.0.2", "CDP")]
+
+
+def test_cdp_merges_into_lldp_of_the_same_device():
+    assert _neighbor_tables(lldp=[("sw1", "10.0.0.9")], cdp=[("sw1.corp(FOC1)", "10.0.0.9")]) == [
+        ("sw1", "10.0.0.9", "LLDP, CDP")]
+
+
+def test_names_alike_with_different_addresses_are_two_devices():
+    assert _neighbor_tables(lldp=[("sw1", "10.0.0.9")], cdp=[("sw1.corp", "10.0.0.8")]) == [
+        ("sw1", "10.0.0.9", "LLDP"), ("sw1.corp", "10.0.0.8", "CDP")]
+
+
+def _svl_ports():
+    """A C9400 pair in StackWise Virtual: per switch a 48-port card in slot
+    5, a 24-port card in slot 6 whose ports go by Gi or Te with their speed,
+    and the supervisor's uplinks in slot 3."""
+    ports, index = [], 0
+    for switch in (2, 1):
+        for slot, count in ((6, 24), (5, 48), (3, 8)):
+            for n in range(1, count + 1):
+                index += 1
+                prefix = "Te" if slot == 3 or (slot == 6 and n % 3 == 0) else "Gi"
+                ports.append(sp.PortInfo(if_index=index, name=f"{prefix}{switch}/{slot}/0/{n}",
+                                         oper_up=n % 4 == 0))
+    return ports
+
+
+def test_a_chassis_line_card_is_a_block_of_its_own():
+    ports = _svl_ports()
+    sp._place(ports)
+    ports.sort(key=sp.panel_order)
+    info = sp.SwitchInfo(ip="10.0.0.1", model="C9407R", ports=ports)
+    assert info.units == [("1", "3"), ("1", "5"), ("1", "6"), ("2", "3"), ("2", "5"), ("2", "6")]
+    card = [p for p in ports if (p.member, p.card) == ("2", "6")]
+    # Gi and Te on one card stay one run of numbers, not main + uplinks.
+    assert [p.number for p in card] == list(range(1, 25))
+    assert not any(p.uplink_group for p in card)
+    # A 3-part stack keeps splitting its uplinks off by name.
+    stack = [sp.PortInfo(if_index=1, name="Gi1/0/1"), sp.PortInfo(if_index=2, name="Gi1/0/2"),
+             sp.PortInfo(if_index=3, name="Te1/1/1")]
+    sp._place(stack)
+    assert [p.card for p in stack] == ["", "", ""] and [p.uplink_group for p in stack] == [False, False, True]
+
+
+def test_the_panel_labels_each_line_card(qapp):
+    from NetInfoView.ui.switch_panel_window import PanelView
+    ports = _svl_ports()
+    sp._place(ports)
+    ports.sort(key=sp.panel_order)
+    view = PanelView()
+    view.set_ports(sp.SwitchInfo(ip="10.0.0.1", model="C9407R", ports=ports))
+    # One panel per switch, titled, with a row per card.
+    assert [text for _, text in view._titles] == ["Switch 1", "Switch 2"]
+    assert [text for _, text in view._labels] == ["Slot 3", "Slot 5", "Slot 6"] * 2
+    assert len(view._panels) == 2 and len(view._dividers) == 4
+    # Each port is drawn once, and the card's numbers don't repeat in its block.
+    assert len(view._rects) == len(ports)
+    view.set_available_width(1300)
+    assert view.width() <= 1300
+
+
+def _table(w, key):
+    table = w._port_tables[key]
+    proxy = table["proxy"]
+    return [[proxy.index(row, column).data() for column in range(proxy.columnCount())]
+            for row in range(proxy.rowCount())]
+
+
+def test_bandwidth_and_broadcast_tables(qapp, agent, monkeypatch):
+    from NetInfoView.ui import switch_panel_window as spw
+    clock = [100.0]
+    monkeypatch.setattr(spw.time, "monotonic", lambda: clock[0])
+    w = spw.SwitchPanelWindow("127.0.0.1")
+    w.show_info(_fetch(agent))
+    linked = [p for p in w.info.ports + w.info.lags if p.oper_up]
+    assert len(_table(w, "bandwidth")) == len(linked)
+    assert "two polls" in w._port_tables["broadcast"]["status"].text()
+
+    port = next(p for p in w.info.ports if p.if_index == 2)  # 1 Gbps
+    w.apply_status({2: sp.PortStatus(True, True, 0, 0, 0, 0, 0)})
+    clock[0] += 5
+    # 800 Mbit/s in over 5 s, and 3,000 broadcasts a second.
+    w.apply_status({2: sp.PortStatus(True, True, 800_000_000 * 5 // 8, 0, 0, 0, 15_000)})
+    rows = _table(w, "bandwidth")
+    assert rows[0][1:] == [port.name, port.alias or "—", "1 Gbps", "800.0 Mbps", "0 bps", "80.0 %"]
+    rows = _table(w, "broadcast")
+    assert rows[0][1] == port.name and rows[0][3:] == ["3,000 /s", "Storm"]
+    assert w._port_tables["broadcast"]["status"].text().startswith("1 port(s) in a broadcast storm")
+
+    # A row click selects its port.
+    other = next(p for p in linked if p.if_index != 2)
+    proxy = w._port_tables["bandwidth"]["proxy"]
+    row = next(r for r in range(proxy.rowCount()) if proxy.index(r, 1).data() == other.name)
+    w._port_row_clicked(proxy, proxy.index(row, 1))
+    assert w.panel.current.if_index == other.if_index
+
+    # A search narrows the rows.
+    w._port_tables["bandwidth"]["search"].setText(port.name)
+    assert [r[1] for r in _table(w, "bandwidth")] == [port.name]
+    w.close()
+
+
+def test_edit_snmp_reads_the_switch_again_with_a_new_address_or_community(qapp, monkeypatch):
+    from NetInfoView.ui import switch_panel_window as spw
+    asked = []
+
+    class FakeThread:
+        def __init__(self, ip, names):
+            asked.append((ip, names))
+            self.done = type("S", (), {"connect": lambda *a: None, "disconnect": lambda *a: None})()
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(spw, "SwitchPanelThread", FakeThread)
+    monkeypatch.setattr(spw, "track", lambda thread: thread)
+    monkeypatch.setattr(spw, "retire", lambda thread: None)
+    w = spw.SwitchPanelWindow("")
+    w.community.setText("public")
+    w.host.setText("10.0.0.1")
+    w.start()
+    assert asked == [("10.0.0.1", ["public"])]
+    w.show_info(sp.SwitchInfo(ip="10.0.0.1", error="No SNMP answer"))
+
+    # A new community for the same switch: tried first.
+    assert w.edit_switch("10.0.0.1", "10.0.0.1", "s3cret")
+    assert asked[-1] == ("10.0.0.1", ["s3cret", "public"])
+    w.sections["10.0.0.1"].thread = None
+
+    # A new address: the panel moves to it.
+    assert w.edit_switch("10.0.0.1", "10.0.0.2", "s3cret")
+    assert list(w.sections) == ["10.0.0.2"] and asked[-1] == ("10.0.0.2", ["s3cret", "public"])
+    w.sections["10.0.0.2"].thread = None
+
+    # Bad input changes nothing.
+    assert not w.edit_switch("10.0.0.2", "not-an-ip", "s3cret")
+    assert not w.edit_switch("10.0.0.2", "10.0.0.2", "")
+    assert w._snmp_problem("10.0.0.2", "10.0.0.2", "") == "Type an SNMP community."
+
+    # The dialog: cancelled is no change.
+    monkeypatch.setattr(w, "_ask_switch_snmp", lambda ip, community: None)
+    count = len(asked)
+    assert not w.edit_switch("10.0.0.2") and len(asked) == count
+    assert w.sections["10.0.0.2"].edit.text() == "Edit SNMP"
+    w.close()

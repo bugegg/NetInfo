@@ -192,3 +192,8 @@ def test_repeat_count_regroups_its_digits_while_typing(qapp):
     QTest.keyClicks(edit, "5")
     assert edit.text() == "1,500,000"
     assert edit.cursorPosition() == 3  # 1,5|00,000
+
+
+def test_the_legend_explains_every_character():
+    explained = {char for char, _ in repeat_ping.LEGEND}
+    assert set(repeat_ping._CHAR_FOR_STATUS.values()) | {"?"} <= explained

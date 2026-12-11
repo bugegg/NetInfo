@@ -17,6 +17,7 @@ from ..fileio.hostfile import (
     HostListError,
     ParsedHost,
     has_hosts,
+    invalid_hosts_message,
     parse_host_list,
 )
 
@@ -83,9 +84,14 @@ class AddHostsDialog(QDialog):
     def accept(self) -> None:
         """Stay open with an explanation rather than accept an unusable list."""
         try:
-            self.hosts()
+            hosts = self.hosts()
         except HostListError as exc:
             QMessageBox.warning(self, "Add Hosts", str(exc))
+            return
+        # Disabled lines are never pinged; they may be notes like "#--- lab ---".
+        message = invalid_hosts_message([h for h in hosts if h.enabled])
+        if message:
+            QMessageBox.warning(self, "Add Hosts", message)
             return
         super().accept()
 
