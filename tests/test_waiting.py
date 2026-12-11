@@ -1,5 +1,4 @@
 import os
-import resource
 import socket
 import sys
 
@@ -19,6 +18,8 @@ def test_ready_reports_readable_and_writable():
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX descriptor numbers")
 def test_ready_accepts_descriptors_past_select_limit():
+    import resource  # POSIX only
+
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if hard != resource.RLIM_INFINITY and hard < 1100:
         pytest.skip("descriptor limit too low")
