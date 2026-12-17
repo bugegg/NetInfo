@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
 from PyQt6.QtWidgets import QApplication
@@ -115,7 +116,16 @@ def main(argv: list[str] | None = None) -> int:
     window.show()
     if settings.start_ping_immediately and window._model.rowCount():
         window.start_pinging()
-    return app.exec()
+    code = app.exec()
+    from .ui import threads
+
+    if threads.any_running():
+        # One that wouldn't stop in time (threads.stop_all waited): Qt would
+        # abort, as a crash, on destroying it. Everything is saved by now.
+        sys.stdout and sys.stdout.flush()
+        sys.stderr and sys.stderr.flush()
+        os._exit(code)
+    return code
 
 
 if __name__ == "__main__":

@@ -1,0 +1,962 @@
+"""The Switch Panel's topology diagram (ui/topology_view.py)."""
+
+from __future__ import annotations
+
+import pytest
+from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QObject, QPointF, QRectF, pyqtSignal
+from test_main_window import qapp, window  # noqa: F401
+
+from NetInfoView.ping.switch_ports import ERROR, Neighbor, PortInfo, SwitchInfo
+from NetInfoView.ui import topology_view as tv
+from NetInfoView.ui.switch_panel_window import neighbor_kind
+
+
+def _switch(ip, name, neighbors, ports=()):
+    info = SwitchInfo(ip, name=name, model="WS-C2960X")
+    info.ports = [PortInfo(i, n, oper_up=True, number=i) for i, n in ports]
+    info.neighbors = list(neighbors)
+    return info
+
+
+def _core():
+    return _switch("10.0.0.1", "core", [
+        Neighbor(1, "TenGigabitEthernet1/1/1", "fw1", "port1", "10.0.0.254", "FortiGate-100F", "LLDP"),
+        Neighbor(2, "GigabitEthernet1/0/2", "acc1.corp.local", "GigabitEthernet0/49",
+                 "10.0.0.2", "cisco WS-C2960X", "CDP"),
+        Neighbor(3, "GigabitEthernet1/0/3", "ap-x(FOC1)", "Gi0", "", "cisco AIR-AP2802I", "CDP"),
+    ], ports=[(1, "Te1/1/1"), (2, "Gi1/0/2"), (3, "Gi1/0/3")])
+
+
+def _access():
+    return _switch("10.0.0.2", "acc1", [
+        Neighbor(49, "GigabitEthernet0/49", "core.corp(FOC9)", "GigabitEthernet1/0/2",
+                 "10.0.0.1", "cisco WS-C3750X", "CDP"),
+        Neighbor(5, "GigabitEthernet0/5", "SEP001122334455", "Port 1", "10.0.3.4",
+                 "Cisco IP Phone 8845", "CDP"),
+    ], ports=[(49, "Gi0/49"), (5, "Gi0/5")])
+
+
+@pytest.mark.parametrize("name, short", [
+    ("GigabitEthernet1/0/48", "Gi1/0/48"), ("TenGigabitEthernet1/1/1", "Te1/1/1"),
+    ("Ten-GigabitEthernet1/0/25", "XGE1/0/25"), ("Port-channel2", "Po2"), ("port1", "port1"),
+    ("FastEthernet 0/1", "Fa0/1"), ("FiveGigabitEthernet1/0/1", "Fi1/0/1"),
+    ("HundredGigE1/0/49", "Hu1/0/49"), ("FooBarEthernet 0/3", "Fo0/3"), ("eth0", "eth0"),
+    ("vmnic2", "vmnic2"),
+])
+def test_short_port(name, short):
+    assert tv.short_port(name) == short
+
+
+@pytest.mark.parametrize("name, shown", [
+    ("SW-AP01.corp.local(FOC1234)", "SW-AP01"), ("core", "core"), ("10.0.0.9", "10.0.0.9"),
+])
+def test_display_name(name, shown):
+    assert tv.display_name(name) == shown
+
+
+@pytest.mark.parametrize("name, platform, kind", [
+    ("fw1", "", "firewall"),
+    ("lobby-1", "cisco AIR-AP2802I-S-K9", "ap"),
+    ("SEP001122334455", "Cisco IP Phone 8845", "phone"),
+    ("bldg-b", "cisco WS-C2960X-48FPD-L", "switch"),
+    ("esx01", "VMware ESX", "server"),
+    ("bldg-c", "Cisco IOS Software, C2960X Software (C2960X-UNIVERSALK9-M), Version 15.2", "switch"),
+    ("x", "Cisco IOS Software, C3560CX Software (C3560CX-UNIVERSALK9-M)", "switch"),
+    ("x", "Cisco IOS Software [Fuji], Catalyst L3 Switch Software (CAT3K_CAA-UNIVERSALK9-M)", "switch"),
+    ("x", "Cisco IOS Software, s72033_rp Software (s72033_rp-ADVIPSERVICESK9-M)", "switch"),
+    ("x", "Cisco IOS Software, C2700 Software (AP3G2-K9W8-M)", "ap"),
+    ("x", "Cisco IOS Software, C2900 Software (C2900-UNIVERSALK9-M)", ""),
+    ("x", "cisco C9120AXI-S", "ap"),
+    ("x", "Cisco AP Software, ap1g7-k9w8 Version: 17.9.4.27", "ap"),
+    ("1A1-9120AXI", "", "ap"),
+    ("1A3-2802E", "", "ap"),
+    ("x", "cisco C9200L-48P-4G", "switch"),
+    ("B1_N2_G48", "", ""),
+    ("thing", "", ""),
+])
+def test_neighbor_kind(name, platform, kind):
+    assert neighbor_kind(name, platform) == kind
+
+
+def test_one_switch_and_what_it_hears():
+    topo = tv.build_topology([_core()], neighbor_kind)
+    assert {n.name: n.kind for n in topo.nodes.values()} == {
+        "core": "switch", "fw1": "firewall", "acc1": "switch", "ap-x": "ap"}
+    assert len(topo.edges) == 3
+    fw = next(e for e in topo.edges if "n:fw1" in (e.a, e.b))
+    assert fw.label("sw:10.0.0.1") == "Te1/1/1 ↔ port1"
+    assert fw.label("n:fw1") == "port1 ↔ Te1/1/1"
+
+
+def test_two_switches_read_share_one_link():
+    """Each hears the other: one node each, one edge with one link, both
+    ports known; the neighbour named with a domain and serial is the switch read."""
+    topo = tv.build_topology([_core(), _access()], neighbor_kind)
+    scanned = [n for n in topo.nodes.values() if n.scanned]
+    assert sorted(n.name for n in scanned) == ["acc1", "core"]
+    assert "n:acc1" not in topo.nodes and "n:core" not in topo.nodes
+    edge = next(e for e in topo.edges if {e.a, e.b} == {"sw:10.0.0.1", "sw:10.0.0.2"})
+    assert len(edge.links) == 1
+    assert edge.label("sw:10.0.0.1") == "Gi1/0/2 ↔ Gi0/49"
+
+
+def test_a_device_two_switches_hear_is_one_node():
+    a = _switch("10.0.0.1", "a", [Neighbor(1, "Gi1/0/1", "srv.corp", "eth0", "10.0.5.5", "Linux", "LLDP")])
+    b = _switch("10.0.0.2", "b", [Neighbor(1, "Gi1/0/1", "srv", "eth1", "10.0.5.5", "Linux", "LLDP")])
+    topo = tv.build_topology([a, b], neighbor_kind)
+    assert [n.id for n in topo.nodes.values() if not n.scanned] == ["n:srv"]
+    assert len(topo.edges) == 2
+
+
+def test_port_channel_members_are_one_edge_with_the_worst_state():
+    info = _switch("10.0.0.1", "core", [
+        Neighbor(23, "GigabitEthernet1/0/23", "sw-ap01", "Gi0/49", "10.0.0.21", "", "CDP"),
+        Neighbor(24, "GigabitEthernet1/0/24", "sw-ap01", "Gi0/50", "10.0.0.21", "", "CDP"),
+    ], ports=[(23, "Gi1/0/23"), (24, "Gi1/0/24")])
+    for port in info.ports:
+        port.lag = "Po2"
+    info.ports[1].err_disabled = "bpduguard"
+    topo = tv.build_topology([info], neighbor_kind)
+    (edge,) = topo.edges
+    assert edge.label() == "Po2 · 2 links"
+    assert edge.state == ERROR
+
+
+def test_levels_put_firewalls_above_and_devices_below():
+    topo = tv.build_topology([_core(), _access()], neighbor_kind)
+    level = tv.levels(topo)
+    assert level["n:fw1"] < level["sw:10.0.0.1"] < level["sw:10.0.0.2"]
+    assert level["n:sep001122334455"] > level["sw:10.0.0.2"]
+    assert level["n:ap-x"] > level["sw:10.0.0.1"]
+
+
+def test_view_lays_out_without_overlap(qapp):
+    infos = [_switch("10.0.0.1", "core", [
+        Neighbor(i, f"Gi1/0/{i}", f"ap-{i}", "Gi0", f"10.0.1.{i}", "AIR-AP", "CDP")
+        for i in range(1, 15)])]
+    view = tv.TopologyView()
+    view.set_available_width(900)
+    view.set_topology(tv.build_topology(infos, neighbor_kind))
+    rects = list(view.rects.values())
+    assert len(rects) == 15
+    for n, a in enumerate(rects):
+        assert a.left() >= 0 and a.right() <= view.width()
+        for b in rects[n + 1:]:
+            assert not a.intersects(b)
+
+
+def _big():
+    """A core with two firewalls, six access switches and five servers;
+    two access switches read, one with nine APs, the other four phones and
+    a link to the first."""
+    def heard(i, name, platform, ip=""):
+        return Neighbor(i, f"Gi1/0/{i}", name, "Gi0/1", ip, platform, "CDP")
+    core = SwitchInfo("10.0.0.1", name="CORE")
+    core.neighbors = ([heard(1, "FW-1", "FortiGate", "10.0.0.254"),
+                       heard(2, "FW-2", "FortiGate", "10.0.0.253")]
+                      + [heard(10 + i, f"SW-ACC-{i}", "cisco WS-C2960X", f"10.0.0.{10 + i}")
+                         for i in range(6)]
+                      + [heard(30 + i, f"srv-{i}", "Linux") for i in range(5)])
+    acc0 = SwitchInfo("10.0.0.10", name="SW-ACC-0")
+    acc0.neighbors = ([Neighbor(1, "Gi0/1", "CORE", "Gi1/0/10", "10.0.0.1", "cisco", "CDP")]
+                      + [heard(2 + i, f"AP-{i}", "AIR-AP2802") for i in range(9)])
+    acc1 = SwitchInfo("10.0.0.11", name="SW-ACC-1")
+    acc1.neighbors = ([Neighbor(1, "Gi0/1", "CORE", "Gi1/0/11", "10.0.0.1", "cisco", "CDP"),
+                       Neighbor(2, "Gi0/2", "SW-ACC-0", "Gi0/48", "10.0.0.10", "cisco WS-C", "CDP")]
+                      + [heard(3 + i, f"PHONE-{i}", "IP Phone") for i in range(4)])
+    return tv.build_topology([core, acc0, acc1], neighbor_kind)
+
+
+def _segments(view):
+    """Every straight piece of every line: (the node it comes down from,
+    start, end). Lines from one node share its trunk; others never touch."""
+    out = []
+    for k, (_, upper, points, _) in enumerate(view.routes):
+        out += [(upper, a, b) for a, b in zip(points, points[1:])]
+    for n, (owner, trunk, y0, columns) in enumerate(view.buses):
+        key = owner
+        xs = [trunk[0].x()] + [foot.x() for foot, _ in columns]
+        out.append((key, trunk[0], trunk[1]))
+        out.append((key, QPointF(min(xs), y0), QPointF(max(xs), y0)))
+        for foot, stubs in columns:
+            out.append((key, QPointF(foot.x(), y0), foot))
+            out += [(key, a, b) for _, _, (a, b) in stubs]
+    return out
+
+
+def _campus():
+    """Two levels of distribution, as in a building: a core with a firewall
+    and ten floor switches, some with access points, and a second switch
+    with big branches of its own."""
+    infos, count = [], 0
+
+    def switch(name, above, platform="cisco WS-C2960X"):
+        nonlocal count
+        count += 1
+        info = SwitchInfo(f"10.0.0.{count}", name=name)
+        infos.append(info)
+        if above is not None:
+            n = len(above.neighbors) + 1
+            above.neighbors.append(Neighbor(n, f"Gi1/0/{n}", name, "Gi1/0/48", info.ip, platform, "CDP"))
+            info.neighbors.append(Neighbor(48, "Gi1/0/48", above.name, f"Gi1/0/{n}", above.ip,
+                                           platform, "CDP"))
+        return info
+
+    def devices(info, prefix, count, platform="AIR-AP2802"):
+        for i in range(count):
+            n = len(info.neighbors) + 60
+            info.neighbors.append(Neighbor(n, f"Gi1/0/{n}", f"{prefix}-{i}", "Gi0", "", platform, "CDP"))
+    core = switch("CORE", None)
+    devices(core, "FW", 1, "FortiGate")
+    for i in range(10):
+        devices(switch(f"FLOOR-{i}", core), f"AP{i}", (0, 0, 3, 1)[i % 4])
+    dist = switch("DIST", core)
+    devices(dist, "EDGE-FW", 1, "FortiGate")
+    for i in range(4):
+        branch = switch(f"BRANCH-{i}", dist)
+        devices(branch, f"DEV{i}", 8)
+        devices(switch(f"LEAF-{i}", branch), f"LAP{i}", 2)
+    return tv.build_topology(infos, neighbor_kind)
+
+
+@pytest.mark.parametrize("topology, grouped", [(_big, False), (_big, True), (_campus, True)])
+@pytest.mark.parametrize("available", [700, 1000, 1600])
+def test_lines_never_run_over_each_other_or_through_a_device(qapp, available, topology, grouped):
+    view = tv.TopologyView()
+    view.set_available_width(available)
+    view.set_grouped(grouped)
+    view.set_topology(topology())
+    assert bool(view.groups) == grouped and len(view.rects) == len(view.topology.nodes)
+    segments = _segments(view)
+    for i, (k1, a1, b1) in enumerate(segments):
+        for k2, a2, b2 in segments[i + 1:]:
+            if k1 == k2:
+                continue
+            if abs(a1.y() - b1.y()) < 0.5 and abs(a2.y() - b2.y()) < 0.5 and abs(a1.y() - a2.y()) < 0.5:
+                lo = max(min(a1.x(), b1.x()), min(a2.x(), b2.x()))
+                hi = min(max(a1.x(), b1.x()), max(a2.x(), b2.x()))
+                assert hi - lo < 1, ("horizontal overlap", k1, k2, a1, a2)
+            if abs(a1.x() - b1.x()) < 0.5 and abs(a2.x() - b2.x()) < 0.5 and abs(a1.x() - a2.x()) < 0.5:
+                lo = max(min(a1.y(), b1.y()), min(a2.y(), b2.y()))
+                hi = min(max(a1.y(), b1.y()), max(a2.y(), b2.y()))
+                assert hi - lo < 1, ("vertical overlap", k1, k2, a1, a2)
+    for k, a, b in segments:
+        piece = QRectF(a, b).normalized().adjusted(-0.1, -0.1, 0.1, 0.1)
+        for node_id, rect in view.rects.items():
+            assert not piece.intersects(rect.adjusted(2, 2, -2, -2)), (k, node_id)
+    rects = list(view.rects.values())
+    for n, a in enumerate(rects):
+        for b in rects[n + 1:]:
+            assert not a.intersects(b)
+
+
+def test_devices_stack_under_their_switch(qapp):
+    view = tv.TopologyView()
+    view.set_available_width(1000)
+    view.set_topology(_big())
+    aps = [view.rects[f"n:ap-{i}"] for i in range(9)]
+    acc0 = view.rects["sw:10.0.0.10"]
+    assert all(r.top() > acc0.bottom() for r in aps)
+    # Eight to a column, one under the other.
+    assert len({r.left() for r in aps[:8]}) == 1
+    assert [r.top() for r in aps[:8]] == sorted(r.top() for r in aps[:8])
+    assert view.rects["n:ap-8"].left() > aps[0].left()
+    # The firewalls in a row of their own on top.
+    assert view.rects["n:fw-1"].bottom() < view.rects["sw:10.0.0.1"].top()
+
+
+def test_collapsing_hides_what_hangs_under_a_node(qapp):
+    view = tv.TopologyView()
+    view.set_available_width(1000)
+    view.set_topology(_big())
+    toggled = []
+    view.toggled.connect(lambda: toggled.append(1))
+    acc1 = "sw:10.0.0.11"
+    assert view.toggle_rect(acc1) is not None and view.toggle_rect("n:phone-0") is None
+    view.toggle(acc1)
+    assert not any(n.startswith("n:phone") for n in view.rects)
+    assert view.hidden_under(acc1) == 4
+    assert acc1 in view.rects and "sw:10.0.0.10" in view.rects  # linked to core too
+    # Collapsing the core hides all but the firewalls, which aren't under it.
+    view.toggle("sw:10.0.0.1")
+    assert set(view.rects) == {"n:fw-1", "n:fw-2", "sw:10.0.0.1"}
+    # A new reading keeps what's collapsed.
+    view.set_topology(_big())
+    assert "n:phone-0" not in view.rects
+    view.expand_all()
+    assert len(view.rects) == len(view.topology.nodes)
+    assert toggled == [1, 1]
+
+
+class _FakeRead(QObject):
+    """Stands in for SwitchPanelThread: answers from INFOS at once."""
+    done = pyqtSignal(object)
+    finished = pyqtSignal()
+    INFOS: dict = {}
+    started: list = []
+
+    def __init__(self, ip, communities, macs=True):
+        super().__init__()
+        self.ip = ip
+
+    def start(self):
+        _FakeRead.started.append(self.ip)
+        self.done.emit(_FakeRead.INFOS.get(self.ip) or SwitchInfo(self.ip, error="No answer"))
+        self.finished.emit()
+
+    def stop(self):
+        pass
+
+    def isRunning(self):
+        return False
+
+
+@pytest.fixture
+def topology_window(qapp, monkeypatch):
+    from NetInfoView.ui import topology_window as tw
+    monkeypatch.setattr(tw, "SwitchPanelThread", _FakeRead)
+    _FakeRead.INFOS = {"10.0.0.1": _core(), "10.0.0.2": _access()}
+    _FakeRead.started = []
+    opened = []
+    w = tw.TopologyWindow("10.0.0.1", ["s3cret"], open_switch_panel=opened.append)
+    w.opened = opened
+    yield w
+    w.close()
+
+
+def test_window_follows_neighbor_switches(topology_window):
+    w = topology_window
+    w.start()
+    # core hears acc1 (a switch: read too) and fw1 / ap-x (not switches: not read).
+    assert _FakeRead.started == ["10.0.0.1", "10.0.0.2"]
+    assert sorted(w.infos) == ["10.0.0.1", "10.0.0.2"]
+    assert not w.busy and w.button.text() == "Discover"
+    topo = w.view.topology
+    assert sum(n.scanned for n in topo.nodes.values()) == 2
+    assert "2 switches read" in w.status.text()
+
+
+def test_window_without_following_reads_only_the_one_typed(topology_window):
+    w = topology_window
+    w.follow.setChecked(False)
+    w.start()
+    assert _FakeRead.started == ["10.0.0.1"]
+    # A neighbour switch double-clicked is read anyway.
+    w._activated(w.view.topology.nodes["n:acc1"])
+    assert _FakeRead.started == ["10.0.0.1", "10.0.0.2"]
+
+
+def test_window_stops_at_the_most_switches(topology_window):
+    w = topology_window
+    w.max_switches.setValue(1)
+    w.start()
+    assert _FakeRead.started == ["10.0.0.1"]
+    # It says so, and reads the rest when asked.
+    assert w.view.skipped == {"10.0.0.2"}
+    assert "limit of 1 reached: 1 more not read" in w.status.text()
+    assert w.more_button.isVisibleTo(w) and w.more_button.text() == "Read 1 more"
+    assert "past the switch limit" in w.view.describe(w.view.topology.nodes["n:acc1"])
+    w.more_button.click()
+    assert _FakeRead.started == ["10.0.0.1", "10.0.0.2"]
+    assert not w.view.skipped and not w.more_button.isVisibleTo(w)
+
+
+def test_window_reports_a_switch_that_doesnt_answer(topology_window):
+    w = topology_window
+    w.host.setText("10.9.9.9")
+    w.start()
+    assert "✗ 10.9.9.9: No answer" in w.status.text()
+
+
+def test_window_clicks_and_saves(topology_window, tmp_path):
+    w = topology_window
+    w.start()
+    w._clicked(w.view.topology.nodes["n:fw1"])
+    assert w.detail_title.text() == "fw1" and "port1" in w.detail.text()
+    w._activated(w.view.topology.nodes["sw:10.0.0.2"])
+    assert w.opened == ["10.0.0.2"]
+    assert w.save_image(str(tmp_path / "topology.png"))
+    assert (tmp_path / "topology.png").stat().st_size > 0
+
+
+def test_window_rejects_bad_input(topology_window):
+    w = topology_window
+    w.host.setText("not-an-ip")
+    w.start()
+    assert "not an IPv4 address" in w.status.text() and not _FakeRead.started
+
+
+def test_sidebar_opens_topology_for_the_selected_host(window, monkeypatch):
+    from NetInfoView.ui import topology_window as tw
+    monkeypatch.setattr(tw, "SwitchPanelThread", _FakeRead)
+    _FakeRead.INFOS, _FakeRead.started = {}, []
+    window._dashboard.nav_topology.click()
+    opened = window.findChildren(tw.TopologyWindow)
+    assert len(opened) == 1
+    window._dashboard.nav_topology.click()  # one at a time
+    assert len(window.findChildren(tw.TopologyWindow)) == 1
+    opened[0].close()
+
+
+def test_both_reads_of_a_link_keep_each_ends_ifindex():
+    topo = tv.build_topology([_core(), _access()], neighbor_kind)
+    edge = next(e for e in topo.edges if {e.a, e.b} == {"sw:10.0.0.1", "sw:10.0.0.2"})
+    (link,) = edge.links
+    assert (link.a_if, link.b_if) == (2, 49)
+
+
+def test_clicking_a_line_selects_it(qapp):
+    view = tv.TopologyView()
+    view.set_available_width(1000)
+    view.set_topology(_big())
+    picked = []
+    view.link_clicked.connect(picked.append)
+    edge, _, points, _ = next(r for r in view.routes if {r[0].a, r[0].b} == {"sw:10.0.0.1", "n:fw-1"})
+    middle = (points[1] + points[2]) / 2  # on a horizontal run
+    assert view.edge_at(middle) is edge
+    assert view.edge_at(middle + QPointF(0, 30)) is not edge
+    from PyQt6.QtCore import QEvent
+    from PyQt6.QtGui import QMouseEvent
+    from PyQt6.QtCore import Qt as _Qt
+    press = QMouseEvent(QEvent.Type.MouseButtonPress, middle, middle, _Qt.MouseButton.LeftButton,
+                        _Qt.MouseButton.LeftButton, _Qt.KeyboardModifier.NoModifier)
+    view.mousePressEvent(press)
+    assert picked == [edge] and view.current_edge is edge and view.current is None
+    # A stacked device's stub is a line too.
+    (_, _, _, columns) = next(b for b in view.buses if b[0] == "sw:10.0.0.10")
+    stub_edge, _, (a, b) = columns[0][1][0]
+    assert view.edge_at((a + b) / 2) is stub_edge
+
+
+def test_window_shows_a_links_ports(topology_window):
+    w = topology_window
+    core = _FakeRead.INFOS["10.0.0.1"]
+    port = core.ports[1]  # Gi1/0/2, to acc1
+    port.alias, port.trunk, port.native_vlan, port.speed_mbps = "Uplink acc1", True, 99, 1000
+    port.lag = "Po2"
+    core.lags = [PortInfo(200, "Po2", is_lag=True, oper_up=True, members=["Gi1/0/2"])]
+    w.start()
+    edge = next(e for e in w.view.topology.edges if {e.a, e.b} == {"sw:10.0.0.1", "sw:10.0.0.2"})
+    w._link_clicked(edge)
+    assert w.detail_title.text() == "core ↔ acc1"
+    text = w.detail.text()
+    for expected in ("Gi1/0/2", "Gi0/49", "Uplink acc1", "native 99", "1 Gbps", "Po2",
+                     "Members", "Uplink / trunk"):
+        assert expected in text, expected
+    # A device not read: its port as it names it.
+    fw = next(e for e in w.view.topology.edges if "n:fw1" in (e.a, e.b))
+    w._link_clicked(fw)
+    assert "as the device names it" in w.detail.text() and "port1" in w.detail.text()
+
+
+def _mouse(view, kind, pos, buttons=None):
+    from PyQt6.QtCore import QEvent, Qt as _Qt
+    from PyQt6.QtGui import QMouseEvent
+    types = {"press": QEvent.Type.MouseButtonPress, "move": QEvent.Type.MouseMove,
+             "release": QEvent.Type.MouseButtonRelease}
+    left = _Qt.MouseButton.LeftButton
+    event = QMouseEvent(types[kind], pos, pos, _Qt.MouseButton.NoButton if kind == "move" else left,
+                        left if buttons is None else buttons, _Qt.KeyboardModifier.NoModifier)
+    {"press": view.mousePressEvent, "move": view.mouseMoveEvent,
+     "release": view.mouseReleaseEvent}[kind](event)
+
+
+def test_dragging_a_device_moves_it_and_its_line(qapp):
+    view = tv.TopologyView()
+    view.set_available_width(1000)
+    view.set_topology(_big())
+    moved = []
+    view.moved.connect(lambda: moved.append(1))
+    ap = "n:ap-3"
+    start = view.rects[ap].center()
+    _mouse(view, "press", start)
+    _mouse(view, "move", start + QPointF(2, 1))  # a click that shook: not a drag
+    assert ap not in view.pinned
+    _mouse(view, "move", start + QPointF(400, 120))
+    _mouse(view, "release", start + QPointF(400, 120))
+    assert moved == [1]
+    assert view.rects[ap].center() == start + QPointF(400, 120)
+    # Off the stack's bus, onto a line of its own that ends on it.
+    stubs = [leaf for _, _, _, columns in view.buses for _, s in columns for _, leaf, _ in s]
+    assert ap not in stubs and "n:ap-2" in stubs
+    (route,) = [r for r in view.routes if ap in (r[0].a, r[0].b)]
+    ends = (route[2][0], route[2][-1])
+    assert any(view.rects[ap].adjusted(-1, -1, 1, 1).contains(p) for p in ends)
+    # Kept through a new reading and a collapse elsewhere.
+    view.set_topology(_big())
+    view.toggle("sw:10.0.0.11")
+    assert view.rects[ap].center() == start + QPointF(400, 120)
+    # The widget grows to show a node dragged past its edge.
+    view.drag_to("sw:10.0.0.11", QPointF(1500, 900))
+    view.toggle("sw:10.0.0.11")
+    assert view.width() >= 1500 + view.NODE_W and view.height() >= 900 + view.NODE_H
+    view.reset_layout()
+    assert not view.pinned and view.rects[ap].center() == start
+    assert moved == [1, 1]
+
+
+def test_dragging_a_switch_takes_its_stack_off_the_bus(qapp):
+    view = tv.TopologyView()
+    view.set_available_width(1000)
+    view.set_topology(_big())
+    view.drag_to("sw:10.0.0.10", QPointF(600, 900))
+    assert not any(b[0] == "sw:10.0.0.10" for b in view.buses)
+    lines = [r for r in view.routes if "sw:10.0.0.10" in (r[0].a, r[0].b)]
+    assert len(lines) == 1 + 9  # core, nine APs (SW-ACC-1's link isn't the tree's)
+
+
+def test_a_link_named_by_port_description_is_still_one_link():
+    """LLDP often gives the far port's description, not its name: with
+    both ends read, the description is matched to the port it belongs to."""
+    core = _switch("10.0.0.1", "core", [
+        Neighbor(2, "GigabitEthernet1/0/2", "acc1", "uplink to core", "10.0.0.2", "", "LLDP"),
+    ], ports=[(2, "Gi1/0/2")])
+    core.ports[0].alias = "to acc1 Port Gi0/49"
+    acc = _switch("10.0.0.2", "acc1", [
+        Neighbor(49, "GigabitEthernet0/49", "core", "to acc1 Port Gi0/49", "10.0.0.1", "", "LLDP"),
+    ], ports=[(49, "Gi0/49")])
+    acc.ports[0].alias = "uplink to core"
+    topo = tv.build_topology([core, acc], neighbor_kind)
+    (edge,) = topo.edges
+    (link,) = edge.links
+    assert (link.a_port, link.b_port, link.a_if, link.b_if) == ("Gi1/0/2", "Gi0/49", 2, 49)
+
+
+def test_tooltip_is_just_the_device(qapp):
+    view = tv.TopologyView()
+    view.set_topology(_big())
+    tip = view.describe(view.topology.nodes["sw:10.0.0.1"])
+    assert tip.splitlines()[:2] == ["CORE", "10.0.0.1"]
+    assert "→" not in tip and len(tip.splitlines()) <= 4
+
+
+def test_zoom_scales_the_drawing_and_the_mouse(qapp):
+    view = tv.TopologyView()
+    view.set_available_width(1000)
+    view.set_topology(_big())
+    width, height = view.width(), view.height()
+    view.set_zoom(0.5)
+    # As tall as half; as wide as the room it has (centred in it).
+    assert abs(view.height() - height / 2) <= 1 and view.width() == 1000
+    picked = []
+    view.clicked.connect(picked.append)
+    _mouse(view, "press", view.rects["n:fw-1"].center() * 0.5)
+    _mouse(view, "release", view.rects["n:fw-1"].center() * 0.5)
+    assert [n.id for n in picked] == ["n:fw-1"]
+    view.set_zoom(10)
+    assert view.zoom == view.ZOOM_MAX
+    view.set_zoom(0.01)
+    assert view.zoom == view.ZOOM_MIN
+    assert view.fit_zoom(100, 100) == view.ZOOM_MIN
+    view.set_zoom(1)
+    assert 0.25 < view.fit_zoom(600, 500) < 1
+
+
+def test_window_zoom_buttons(topology_window):
+    w = topology_window
+    w.start()
+    w.zoom_in.click()
+    assert w.zoom_label.text() == "125%" and w.view.zoom == 1.25
+    w.zoom_label.click()
+    assert w.view.zoom == 1.0
+    w.zoom_out.click()
+    assert w.zoom_label.text() == "80%"
+
+
+def test_window_status_is_one_line(topology_window):
+    w = topology_window
+    _FakeRead.INFOS["10.0.0.2"] = None  # acc1 doesn't answer
+    w.start()
+    assert "\n" not in w.status.text()
+    assert "1 didn't answer" in w.status.text()
+    assert "10.0.0.2: No answer" in w.status.toolTip()
+
+
+def test_window_details_show_no_raw_markup(topology_window):
+    w = topology_window
+    w.start()
+    w._clicked(w.view.topology.nodes["sw:10.0.0.1"])
+    assert "&lt;" not in w.detail.text()
+
+
+def test_details_hide_till_something_is_clicked(topology_window):
+    w = topology_window
+    w.start()
+    w.show()
+    assert not w.side.isVisible()
+    before = w.view.rects["sw:10.0.0.1"]
+    w._clicked(w.view.topology.nodes["sw:10.0.0.1"])
+    assert w.side.isVisible()
+    assert w.view.rects["sw:10.0.0.1"] == before  # over the diagram: nothing moves
+    _mouse(w.view, "press", QPointF(2, 2))  # a click on nothing lets go of it
+    _mouse(w.view, "release", QPointF(2, 2))
+    assert w.side.isVisible() and w.view.current is None
+    w.close_side.click()
+    assert not w.side.isVisible() and not w.details_button.isChecked()
+    w.details_button.click()
+    assert w.side.isVisible()
+
+
+def test_dragging_empty_space_pans(topology_window):
+    w = topology_window
+    w.start()
+    w.resize(500, 500)
+    w.show()
+    w.set_zoom(2.0)
+    qapp = QApplication.instance()
+    qapp.processEvents()
+    bar = w.scroll.horizontalScrollBar()
+    bar.setValue(200)
+    spot = QPointF(w.view.width() - 3, 3)  # a corner with nothing in it
+    assert w.view.node_at(spot / w.view.zoom) is None
+    shifts = []
+    w.view.panned.connect(shifts.append)
+    from PyQt6.QtCore import QEvent, Qt
+    from PyQt6.QtGui import QMouseEvent
+    def send(kind, pos, buttons):
+        event = QMouseEvent(kind, pos, w.view.mapToGlobal(pos), Qt.MouseButton.LeftButton,
+                            buttons, Qt.KeyboardModifier.NoModifier)
+        qapp.sendEvent(w.view, event)
+    send(QEvent.Type.MouseButtonPress, spot, Qt.MouseButton.LeftButton)
+    send(QEvent.Type.MouseMove, spot + QPointF(40, 0), Qt.MouseButton.LeftButton)
+    send(QEvent.Type.MouseButtonRelease, spot + QPointF(40, 0), Qt.MouseButton.NoButton)
+    assert shifts and bar.value() < 200
+    assert not w.side.isVisible()  # a drag isn't a click
+
+
+def test_mouse_wheel_zooms(topology_window):
+    w = topology_window
+    w.start()
+    from PyQt6.QtCore import QPoint, Qt
+    from PyQt6.QtGui import QWheelEvent
+    event = QWheelEvent(QPointF(50, 50), QPointF(50, 50), QPoint(0, 0), QPoint(0, 120),
+                        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                        Qt.ScrollPhase.NoScrollPhase, False)
+    QApplication.instance().sendEvent(w.view, event)
+    assert w.view.zoom > 1.0
+
+
+def test_a_core_pair_shares_the_top_row():
+    def sw(ip, name, near):
+        return _switch(ip, name, [Neighbor(i + 1, f"Gi0/{i + 1}", other, "Gi0/1", oip, "", "LLDP")
+                                  for i, (other, oip) in enumerate(near)])
+    accs = [(f"acc{i}", f"10.0.1.{i}") for i in range(4)]
+    infos = [sw("10.0.0.1", "core1", accs + [("core2", "10.0.0.2")]),
+             sw("10.0.0.2", "core2", accs + [("core1", "10.0.0.1")])]
+    infos += [sw(ip, name, [("core1", "10.0.0.1"), ("core2", "10.0.0.2")]) for name, ip in accs]
+    topo = tv.build_topology(infos, neighbor_kind)
+    assert sorted(tv.core_group(topo)) == ["sw:10.0.0.1", "sw:10.0.0.2"]
+    lv = tv.levels(topo)
+    assert lv["sw:10.0.0.1"] == lv["sw:10.0.0.2"] < lv["sw:10.0.1.0"]
+
+
+def test_rearrange_puts_back_and_fits(topology_window):
+    w = topology_window
+    assert not w.auto_button.isEnabled()
+    w.start()
+    assert w.auto_button.isEnabled() and w.auto_button.text() == "Rearrange"
+    w.view.drag_to("n:fw-1", QPointF(600, 400))
+    w.set_zoom(2.0)
+    w.auto_button.click()
+    assert not w.view.pinned and w.view.zoom <= 1.0
+
+
+def test_extra_links_are_counted_not_drawn_till_asked(qapp):
+    view = tv.TopologyView()
+    view.set_available_width(1000)
+    view.set_topology(_big())
+    drawn = {id(r[0]) for r in view.routes} | {id(s[0]) for b in view.buses
+                                              for _, stubs in b[3] for s in stubs}
+    across = next(e for e in view.topology.edges
+                  if {e.a, e.b} == {"sw:10.0.0.10", "sw:10.0.0.11"})
+    assert id(across) in view.extra and id(across) not in drawn
+    assert view.extra_hidden == len(view.extra) >= 1
+    view.set_show_extra(True)
+    assert view.extra_hidden == 0
+    assert any(r[0] is across for r in view.routes)
+
+
+def test_window_extra_links_button(topology_window):
+    w = topology_window
+    w.start()
+    hidden = w.view.extra_hidden
+    if hidden:
+        assert f"{hidden} extra not drawn" in w.status.text()
+    w.extra_button.click()
+    assert w.view.show_extra and "extra not drawn" not in w.status.text()
+
+
+def test_window_shows_that_it_is_searching(topology_window, monkeypatch):
+    """A spinner while switches are being read, a bigger one in the middle
+    till there is something to draw."""
+    w = topology_window
+    monkeypatch.setattr(_FakeRead, "start", lambda self: None)  # no answer yet
+    w.start()
+    assert w.status.text() == "Searching… 0 of 1 done"
+    assert w.spinner.isVisibleTo(w) and w.searching.isVisibleTo(w)
+    assert "10.0.0.1" in w.searching_label.text()
+    w._reading["10.0.0.1"].done.emit(_core())  # leads to 10.0.0.2
+    assert w.status.text().startswith("Searching… 1 of 2 done · 1 switch read")
+    assert w.spinner.isVisibleTo(w) and not w.searching.isVisibleTo(w)
+    w._reading["10.0.0.2"].done.emit(_access())
+    assert "Searching" not in w.status.text() and not w.spinner.isVisibleTo(w)
+
+
+def test_window_stopped_before_any_answer(topology_window, monkeypatch):
+    w = topology_window
+    monkeypatch.setattr(_FakeRead, "start", lambda self: None)
+    w.start()
+    w.stop()
+    assert w.status.text() == "Stopped before any switch answered"
+    assert not w.spinner.isVisibleTo(w) and not w.searching.isVisibleTo(w)
+
+
+def test_a_device_says_what_it_was_heard_over(topology_window):
+    w = topology_window
+    core = _core()
+    core.neighbors[0].protocol = "LLDP, CDP"
+    _FakeRead.INFOS = {"10.0.0.1": core}
+    w.start()
+    node = w.view.topology.nodes["n:fw1"]
+    assert "Heard over LLDP and CDP" in w.view.describe(node)
+    w._clicked(node)
+    assert "Heard over" in w.detail.text() and "LLDP and CDP" in w.detail.text()
+
+
+def test_groups_are_a_frame_per_branch(qapp):
+    view = tv.TopologyView()
+    view.set_available_width(1400)
+    view.set_topology(_campus())
+    view.set_grouped(True)
+    frames = {g.title: g for g in view.groups}
+    assert "On CORE · 6 devices" in frames and "FLOOR-2 · 3 devices" in frames
+    # A switch's frame holds all that's under it: what's on DIST is in DIST's.
+    heads = {view.topology.nodes[g.head].name: g for g in view.groups if g.head}
+    assert heads["BRANCH-3"].above == heads["DIST"].head
+    assert heads["LEAF-3"].above == heads["BRANCH-3"].head
+    assert [heads[n].layer for n in ("DIST", "BRANCH-3", "LEAF-3")] == [0, 1, 2]
+    for outer, inner in (("DIST", "BRANCH-3"), ("BRANCH-3", "LEAF-3")):
+        assert heads[outer].rect.contains(heads[inner].rect)
+    assert heads["DIST"].title == "DIST · 49 devices"
+    assert len({g.rect.top() for g in view.groups if g.above == heads["DIST"].head}) == 1
+    # Every device but the core and its firewall is in one frame, inside it.
+    placed = [n for g in view.groups for n in g.rects]
+    assert len(placed) == len(set(placed)) == len(view.rects) - 2
+    for g in view.groups:
+        assert all(g.rect.contains(view.rects[n]) for n in g.rects)
+        assert all(not g.rect.intersects(o.rect) or g.rect.contains(o.rect)
+                   or o.rect.contains(g.rect) for o in view.groups)
+        # No device of another group under a frame that isn't around it.
+        assert not any(g.rect.intersects(view.rects[n]) for o in view.groups
+                       if not g.rect.contains(o.rect) for n in o.rects
+                       if not o.rect.contains(g.rect))
+        for o in view.groups:
+            if o.rect.contains(g.rect) and o is not g:
+                assert not any(g.rect.intersects(view.rects[n]) for n in o.rects)
+    assert "n:edge-fw-0" in heads["DIST"].rects  # a firewall not on the core
+    # Collapsed, a branch keeps its frame; the plain tree comes back.
+    view.toggle(heads["FLOOR-2"].head)
+    assert any(g.title.startswith("FLOOR-2") for g in view.groups)
+    view.set_grouped(False)
+    assert not view.groups
+
+
+def test_fit_zooms_back_in_after_zooming_out(qapp):
+    view = tv.TopologyView()
+    view.set_available_width(1400)
+    view.set_grouped(True)
+    view.set_topology(_campus())
+    fit = view.fit_zoom(1400, 5000)
+    view.set_zoom(0.25)
+    assert view.fit_zoom(1400, 5000) == pytest.approx(fit)
+
+
+def test_window_groups_once_the_search_is_done(topology_window, monkeypatch):
+    w = topology_window
+    monkeypatch.setattr(_FakeRead, "start", lambda self: None)
+    w.start()
+    w._reading["10.0.0.1"].done.emit(_core())
+    assert w.busy and not w.view.groups
+    w._reading["10.0.0.2"].done.emit(_access())
+    assert not w.busy and [g.title for g in w.view.groups] == ["On core · 1 device", "acc1 · 1 device"]
+    w.group_button.click()
+    assert not w.view.groups and len(w.view.rects) == len(w.view.topology.nodes)
+
+
+def test_options_apply_at_once_to_the_windows_open(window, monkeypatch):
+    from dataclasses import replace
+
+    from PyQt6.QtWidgets import QDialog
+
+    from NetInfoView.ping import snmp
+    from NetInfoView.settings import Settings
+    from NetInfoView.ui import main_window as mw
+
+    saved = []
+    monkeypatch.setattr(Settings, "save", lambda self: saved.append(replace(self)))
+    monkeypatch.setattr(snmp, "_communities", [b"old"])
+    settings = window.settings
+    settings.snmp_community = "old"
+    untouched, typed = window.topology(), window.switch_ports()
+    typed.community.setText("typed-here")
+
+    class Accepted:
+        def __init__(self, settings, *_):
+            self.settings = settings
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        def result_settings(self):
+            return replace(self.settings, snmp_community="new", ping_timeout_ms=1234)
+    monkeypatch.setattr(mw, "OptionsDialog", Accepted)
+    window.show_options()
+    # Saved straight away, and the same object the open windows hold.
+    assert [(s.snmp_community, s.ping_timeout_ms) for s in saved] == [("new", 1234)]
+    assert window.settings is settings is untouched._settings
+    assert untouched.community.text() == "new, public"
+    assert typed.community.text() == "typed-here"
+    untouched.close()
+    typed.close()
+
+
+def _star(*links):
+    """Switches read, linked as given: ("CORE", "DIST"), ..."""
+    names = list(dict.fromkeys(n for link in links for n in link))
+    infos = {n: SwitchInfo(f"10.0.0.{i + 1}", name=n) for i, n in enumerate(names)}
+    for a, b in links:
+        for one, other in ((a, b), (b, a)):
+            i = len(infos[one].neighbors) + 1
+            infos[one].neighbors.append(Neighbor(i, f"Gi0/{i}", other, "", infos[other].ip,
+                                                 "cisco WS-C2960X", "CDP"))
+    return tv.build_topology(list(infos.values()), neighbor_kind)
+
+
+def _core_names(topo):
+    return sorted(topo.nodes[n].name for n in tv.core_group(topo))
+
+
+def test_the_switch_named_core_is_the_root():
+    """Even when a distribution switch has more switches on it."""
+    floors = [("HQ-DISTRIBUTE", f"FLOOR-{i}") for i in range(6)]
+    topo = _star(("HQ-CORE-SW01", "HQ-DISTRIBUTE"), ("HQ-CORE-SW01", "SERVER-SW"), *floors)
+    assert _core_names(topo) == ["HQ-CORE-SW01"]
+    level = {topo.nodes[n].name: row for n, row in tv.levels(topo).items()}
+    assert (level["HQ-CORE-SW01"], level["HQ-DISTRIBUTE"], level["FLOOR-0"]) == (0, 1, 2)
+    # Two named so and linked are the pair; with none, the most linked is it.
+    assert _core_names(_star(("CORE-1", "CORE-2"), ("CORE-1", "A"), ("CORE-2", "B"))) == [
+        "CORE-1", "CORE-2"]
+    assert _core_names(_star(("SCORE-1", "DIST"), ("DIST", "A"), ("DIST", "B"))) == ["DIST"]
+
+
+@pytest.mark.parametrize("name, core", [
+    ("HQ-CoreSW", True), ("core", True), ("HQCore1", True), ("N1_CORE_A", True),
+    ("SCORE-1", False), ("Encore", False), ("DIST-1", False),
+])
+def test_core_names(name, core):
+    assert bool(tv._CORE_NAME.search(name)) == core
+
+
+def test_hide_and_show_per_frame(qapp):
+    view = tv.TopologyView()
+    view.set_available_width(1400)
+    view.set_grouped(True)
+    view.set_topology(_campus())
+    everything = set(view.rects)
+    toggled = []
+    view.toggled.connect(lambda: toggled.append(1))
+
+    def head(name):
+        return next(g for g in view.groups if g.head and view.topology.nodes[g.head].name == name)
+    # A frame's own button, on its title: what's under it goes, rows below too.
+    branch = head("BRANCH-0")
+    button = view.toggle_rect(branch.head)
+    assert branch.rect.contains(button) and not button.intersects(view.rects[branch.head])
+    _mouse(view, "press", button.center())
+    assert everything - set(view.rects) == {n for n in everything if n.startswith(("n:dev0", "n:lap0"))
+                                            or view.topology.nodes[n].name == "LEAF-0"}
+    assert view._toggle_text(branch.head) == "+ Show 11" and head("BRANCH-0").title == "BRANCH-0"
+    view.expand_all()
+    assert set(view.rects) == everything and toggled == [1]
+    # The plain tree keeps its own small buttons.
+    view.set_grouped(False)
+    assert view._toggle_text(branch.head) == "−"
+
+
+def test_fewer_levels(qapp):
+    view = tv.TopologyView()
+    view.set_available_width(1400)
+    view.set_grouped(True)
+    view.set_topology(_campus())
+    view.set_show_extra(True)
+    everything = set(view.rects)
+    names = {n.name: n.id for n in view.topology.nodes.values()}
+    assert (view.level(), view.levels, view.anything_hidden()) == (4, 4, False)
+    # The last level is the devices that aren't switches; firewalls stay.
+    view.set_level(3)
+    left = {view.topology.nodes[n].kind for n in view.rects}
+    assert left == {"switch", "firewall"}
+    assert sum(view.topology.nodes[n].kind == "switch" for n in view.rects) == 20
+    dist, branch, leaf = names["DIST"], names["BRANCH-0"], names["LEAF-0"]
+    assert leaf in next(g.items for g in view.groups if g.head == branch)
+    assert view._toggle_text(leaf) == "+2" and view._toggle_text(branch) == "+ Show 8"
+    assert view._toggle_text(dist) == "− Hide"  # nothing of its own left out
+    assert view.grab().width() > 0
+    # One opened on its own, the others not.
+    _mouse(view, "press", view.toggle_rect(branch).center())
+    assert "n:dev0-0" in view.rects and "n:dev1-0" not in view.rects
+    _mouse(view, "press", view.toggle_rect(leaf).center())
+    assert "n:lap0-0" in view.rects and "n:lap1-0" not in view.rects
+    # Fewer: a switch past the level in its switch's frame, saying what it hides.
+    view.set_level(0)
+    assert view.level() == 1 and view.anything_hidden()
+    assert branch in next(g.items for g in view.groups if g.head == dist)
+    assert view._toggle_text(branch) == "+11" and leaf not in view.rects
+    view.set_level(99)
+    assert set(view.rects) == everything and not view.anything_hidden()
+
+
+def test_devices_on_the_core_are_the_last_level_too(qapp):
+    view = tv.TopologyView()
+    view.set_grouped(True)
+    view.set_topology(tv.build_topology([_core(), _access()], neighbor_kind))
+    core = "sw:10.0.0.1"
+    assert view.levels == 2
+    view.set_level(1)
+    assert set(view.rects) == {core, "sw:10.0.0.2", "n:fw1"}
+    assert view._toggle_text(core) == "+1"
+    _mouse(view, "press", view.toggle_rect(core).center())
+    assert "n:ap-x" in view.rects
+
+
+def test_window_level_buttons(topology_window):
+    w = topology_window
+    w.start()
+    assert w.expand_button.text() == "Level 2/2" and not w.level_more.isEnabled()
+    w.view.set_topology(_campus())
+    w._toggled()
+    assert w.expand_button.text() == "Level 4/4" and not w.expand_button.isEnabled()
+    for _ in range(3):
+        w.level_less.click()
+    assert w.expand_button.text() == "Level 1/4" and not w.level_less.isEnabled()
+    w.level_more.click()
+    assert w.expand_button.text() == "Level 2/4"
+    w.expand_button.click()  # everything again
+    assert w.expand_button.text() == "Level 4/4"
+    w.group_button.click()
+    assert w.expand_button.text() == "Show all" and not w.level_less.isVisibleTo(w)
+
+
+def test_a_switch_on_two_goes_under_the_open_one(qapp):
+    view = tv.TopologyView()
+    view.set_grouped(True)
+    topo = _star(("CORE", "A"), ("CORE", "B"), ("A", "BOTH"), ("B", "BOTH"), ("A", "A1"), ("B", "B1"))
+    view.set_topology(topo)
+    ids = {n.name: n.id for n in topo.nodes.values()}
+
+    def frame_of(name):
+        return next(g.head for g in view.groups if ids[name] in g.items)
+    assert frame_of("BOTH") == ids["A"]
+    view.toggle(ids["A"])
+    assert frame_of("BOTH") == ids["B"] and ids["A1"] not in view.rects
