@@ -31,6 +31,7 @@ _PATHS = {
     "pending": '<circle cx="12" cy="12" r="9"/>',
     "clock": '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
     "save": '<path d="M12 3v12M7 10l5 5 5-5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>',
+    "refresh": '<path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/>',
     "run": '<path d="M7 4.5v15l12-7.5z"/>',
     "info": '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>',
     "check": '<circle cx="12" cy="12" r="10" fill="{c}"/><path d="m8 12 3 3 5-6" stroke="#ffffff"/>',
@@ -54,6 +55,11 @@ _PATHS = {
     "laptop": '<rect x="4" y="4" width="16" height="11" rx="1.5"/><path d="M2 19h20l-1.5-2.5h-17z"/>',
     "wifi": '<path d="M2 8.8a15 15 0 0 1 20 0M5 12.4a10 10 0 0 1 14 0M8.5 15.9a5 5 0 0 1 7 0"/>'
             '<circle cx="12" cy="19.2" r="1.3" fill="{c}"/>',
+    # A topology: one box over two, joined like a tree.
+    "topology": '<rect x="9" y="2.5" width="6" height="5" rx="1"/>'
+                '<rect x="2.5" y="16.5" width="6" height="5" rx="1"/>'
+                '<rect x="15.5" y="16.5" width="6" height="5" rx="1"/>'
+                '<path d="M12 7.5V12M5.5 16.5V12h13v4.5"/>',
     # A network switch: Cisco's symbol, a box with traffic crossing both ways.
     "switch": '<rect x="3" y="3" width="18" height="18" rx="3"/>'
               '<path d="M7 9h9m-2-2 2 2-2 2M17 15H8m2-2-2 2 2 2"/>',

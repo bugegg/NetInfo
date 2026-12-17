@@ -1360,3 +1360,52 @@ def test_edit_snmp_reads_the_switch_again_with_a_new_address_or_community(qapp, 
     assert not w.edit_switch("10.0.0.2") and len(asked) == count
     assert w.sections["10.0.0.2"].edit.text() == "Edit SNMP"
     w.close()
+
+
+def test_without_macs_no_mac_table_is_asked_for(agent, monkeypatch):
+    """What Topology reads: neighbours and ports, no VLAN's MAC table."""
+    agent["mib"] = switch_mib(cisco=True)
+    walked = []
+    walk = sp.Session.walk
+
+    def spy(self, base, community=None):
+        walked.append((base, community))
+        return walk(self, base, community)
+    monkeypatch.setattr(sp.Session, "walk", spy)
+    info = sp.fetch("127.0.0.1", ["s3cret"], timeout=0.3, port=agent["port"], macs=False)
+    assert [n.name for n in info.neighbors] == ["core-sw1"] and len(info.ports) == 14
+    assert not info.mac_table
+    assert all(base not in (sp.DOT1D_FDB_PORT, sp.DOT1Q_FDB_PORT) and community is None
+               for base, community in walked)
+
+
+def test_a_read_can_be_called_off(agent):
+    asked = []
+
+    def cancelled():
+        asked.append(1)
+        return len(asked) > 5
+    with pytest.raises(sp.Cancelled):
+        sp.fetch("127.0.0.1", ["s3cret"], timeout=0.3, port=agent["port"], cancelled=cancelled)
+    assert len(asked) == 6  # at the next request, not at the end
+
+
+def test_a_stopped_read_thread_ends_without_a_result(qapp, monkeypatch):
+    """Closing the app mid-read must not leave the thread running: Qt aborts."""
+    import time
+
+    from NetInfoView.ui import switch_panel_window as spw
+
+    def slow(ip, communities, macs=True, cancelled=None):
+        while not cancelled():
+            time.sleep(0.01)
+        raise sp.Cancelled
+    monkeypatch.setattr(sp, "fetch", slow)
+    thread = spw.SwitchPanelThread("10.0.0.1", ["x"])
+    got = []
+    thread.done.connect(got.append)
+    thread.start()
+    thread.stop()
+    assert thread.wait(2000)
+    qapp.processEvents()
+    assert not got

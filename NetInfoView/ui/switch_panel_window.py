@@ -142,7 +142,10 @@ _RULES: list[tuple[str, re.Pattern, tuple[str, ...], int]] = [
     # Before server/AP: "DOA-SERVER-SW4510" is the server farm's switch.
     ("switch", _words("sw", r"sw\d+", "switch", "core", "dist", "distribute", "stack"), (), 0),
     ("ap", re.compile(_words("ap", "wap", "uap").pattern
-                      + r"|access.?point|wireless|wi-?fi", re.I),
+                      + r"|access.?point|wireless|wi-?fi"
+                      # Named after a Cisco model: "1A1-9120AXI", "1A1-2802I".
+                      r"|(?<![a-z\d])(c?91\d\dax[a-z]*|(1[58]|[23][678]|48)\d\d[ie])(?![a-z\d])",
+                      re.I),
      ("ubiquiti", "aruba", "ruckus", "cambium", "meraki", "engenius", "mist systems"), 3),
     ("printer", re.compile(_words("prn").pattern + r"|print|mfp|copier", re.I),
      ("brother", "canon", "epson", "ricoh", "kyocera", "xerox", "lexmark", "konica",
@@ -196,6 +199,34 @@ def is_hub(port: PortInfo) -> bool:
     if len(port.macs) == 2 and port.voice_vlan:
         return False
     return 2 <= len(port.macs) <= switch_ports.UPLINK_MACS
+
+
+#: A neighbour's kind from the platform / description it gives (LLDP's
+#: sysDescr, CDP's platform), when its name doesn't say.
+_PLATFORM_KINDS: list[tuple[str, re.Pattern]] = [
+    ("phone", re.compile(r"phone|\bcp-\d|\bsep[0-9a-f]{12}\b", re.I)),
+    ("ap", re.compile(r"\bair-|aironet|access.?point|cisco ap software|\bcw?91\d\d|\bmr\d{2}\b|\bap\d+g\d",
+                      re.I)),
+    ("firewall", re.compile(r"\basa\b|firepower|fortigate|fortios|pan-os|palo.?alto", re.I)),
+    ("router", re.compile(r"\bisr\d|\basr\d|\bc8[0-9]{3}|routeros|router", re.I)),
+    ("switch", re.compile(r"\bws-c|\bc9[2-6]00|catalyst|nexus|\bn[3579]k|switch|procurve"
+                          # IOS's own description names the software, not the
+                          # model: "C2960X Software (C2960X-UNIVERSALK9-M)".
+                          # (C2900, C3800, C3900 are routers.)
+                          r"|\bc(?:29[4-7]|35[56]|365|375|385|45\d|49\d|65\d|68\d)\d"
+                          r"|\bc1[023]00\b|\bcat\d|\bs72033|\bie[-\d]\d{3}"
+                          r"|\bjl\d{3}|\bicx\d|\bex\d{4}|comware|\bs5\d{3}|\bce\d{4}", re.I)),
+    ("server", re.compile(r"linux|windows|vmware|esxi|ubuntu|debian|red hat", re.I)),
+]
+
+
+def neighbor_kind(name: str, platform: str = "") -> str:
+    """What an LLDP / CDP neighbour is, from its name, else its platform:
+    a key of KINDS, or "" when neither tells."""
+    kind = next((kind for kind, pattern, _, _ in _RULES if pattern.search(name)), "")
+    if kind:
+        return kind
+    return next((kind for kind, pattern in _PLATFORM_KINDS if pattern.search(platform)), "")
 
 
 def device_kind(port: PortInfo, vendor_of: Callable[[str], str]) -> str:
@@ -304,14 +335,23 @@ class MacFilter(QSortFilterProxyModel):
 class SwitchPanelThread(QThread):
     done = pyqtSignal(object)  # SwitchInfo
 
-    def __init__(self, ip: str, communities: list[str]) -> None:
+    def __init__(self, ip: str, communities: list[str], macs: bool = True) -> None:
         super().__init__()
         self._ip = ip
         self._communities = communities
+        self._macs = macs
+        self._stopped = False
+
+    def stop(self) -> None:
+        """Call the read off: it ends at its next request, without `done`."""
+        self._stopped = True
 
     def run(self) -> None:
         try:
-            info = switch_ports.fetch(self._ip, self._communities)
+            info = switch_ports.fetch(self._ip, self._communities, macs=self._macs,
+                                      cancelled=lambda: self._stopped)
+        except switch_ports.Cancelled:
+            return
         except Exception as error:  # noqa: BLE001 - escaping run() aborts the app
             # e.g. the network changed mid-read: "Can't assign requested address".
             info = switch_ports.SwitchInfo(ip=self._ip, error=f"Couldn't read the switch: {error}")

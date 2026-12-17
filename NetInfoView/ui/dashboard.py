@@ -1094,6 +1094,10 @@ class Dashboard(QWidget):
         self.nav_speed_test = self._tool_button("Speed Test", "speed", "navButton",
                                                 w.action_speed_test)
         nav.addWidget(self.nav_speed_test)
+        # Topology draws the switches and their links, found over LLDP / CDP.
+        self.nav_topology = self._tool_button("Topology", "topology", "navButton",
+                                              w.action_topology)
+        nav.addWidget(self.nav_topology)
         # DNS Check grades a domain's DNS and e-mail records.
         self.nav_dns_check = self._tool_button("DNS Check", "dns", "navButton",
                                                w.action_dns_check)
@@ -1710,6 +1714,7 @@ class Dashboard(QWidget):
                              (w.action_telnet, "telnet"), (w.action_open_http, "globe"),
                              (w.action_open_https, "lock"), (w.action_rdp, "devices"),
                              (w.action_snmp_test, "server"), (w.action_switch_ports, "switch"),
+                             (w.action_topology, "topology"),
                              (w.action_port_scan, "portscan"),
                              (w.action_remove, "trash"), (w.action_clear_all, "clearall"),
                              (w.action_dark, "moon"), (w.action_autosize, "autosize"),

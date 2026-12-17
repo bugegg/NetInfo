@@ -289,8 +289,15 @@ class SwitchInfo:
 
 # --- SNMP --------------------------------------------------------------------
 
+class Cancelled(Exception):
+    """The read was called off part-way."""
+
+
 class Session:
     """One switch's SNMP, with the community and version that answered."""
+
+    #: Asked before every request: True calls the read off (Cancelled).
+    cancelled: Callable[[], bool] = staticmethod(lambda: False)
 
     def __init__(self, sock: socket.socket, community: str, version: int) -> None:
         self.sock = sock
@@ -300,6 +307,8 @@ class Session:
     def _send(self, message_for: Callable[[int], bytes], parse,
               attempts: int = ATTEMPTS) -> list | None:
         for _ in range(attempts):
+            if self.cancelled():
+                raise Cancelled
             request_id = random.randrange(1, 1 << 31)
             self.sock.send(message_for(request_id))
             try:
@@ -680,7 +689,9 @@ def read_fdb(session: Session, bridge_to_if: dict[int, int],
     return fdb
 
 
-def read_tables(session: Session) -> Tables:
+def read_tables(session: Session, macs: bool = True) -> Tables:
+    """Without `macs`, the MAC table is left out: the slowest part by far on
+    a Cisco with many VLANs, which keeps one for each."""
     t = Tables()
     t.uptime_ticks = _int(session.get(SYS_UPTIME))
     for name, oid in (
@@ -730,7 +741,8 @@ def read_tables(session: Session) -> Tables:
         if t.cdp_device_id:
             t.cdp_platform = session.walk(CDP_PLATFORM)
         t.err_disable = session.walk(CISCO_ERR_DISABLE)
-    t.fdb = read_fdb(session, _bridge_to_if(t.base_port_if_index), cisco)
+    if macs or t.in_octets:  # telling a LAG's members by octets needs them
+        t.fdb = read_fdb(session, _bridge_to_if(t.base_port_if_index), cisco)
     return t
 
 
@@ -1196,8 +1208,11 @@ def format_rate(bps: float | None) -> str:
 
 
 def fetch(ip: str, communities: list[str], timeout: float = DEFAULT_TIMEOUT,
-          port: int = SNMP_PORT) -> SwitchInfo:
-    """Read `ip`'s ports, with the first of `communities` that answers."""
+          port: int = SNMP_PORT, macs: bool = True,
+          cancelled: Callable[[], bool] | None = None) -> SwitchInfo:
+    """Read `ip`'s ports, with the first of `communities` that answers;
+    without `macs`, not the MACs learned on them (much quicker). Raises
+    Cancelled soon after `cancelled()` turns True."""
     info = SwitchInfo(ip=ip)
     opened = open_session(ip, communities, timeout, port)
     if opened is None:
@@ -1205,13 +1220,15 @@ def fetch(ip: str, communities: list[str], timeout: float = DEFAULT_TIMEOUT,
                       "or an ACL doesn't allow this computer")
         return info
     sock, session = opened
+    if cancelled is not None:
+        session.cancelled = cancelled
     with sock:
         info.community, info.version = session.community, session.version
         info.name = _text(session.get(SYS_NAME))
         info.descr = _text(session.get(SYS_DESCR))
         found = snmp_test.lookup_serial(ip, [session.community], timeout, port)
         info.serial, info.model = found if found else ("", "")
-        tables = read_tables(session)
+        tables = read_tables(session, macs)
         info.ports = build_ports(tables)
         split_uplinks_by_model(info.ports, info.model)
         info.ports.sort(key=panel_order)

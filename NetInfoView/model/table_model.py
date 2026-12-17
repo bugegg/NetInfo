@@ -209,8 +209,18 @@ class HostFilterProxy(QSortFilterProxyModel):
         super().sort(column, order)
 
     def lessThan(self, left: QModelIndex, right: QModelIndex) -> bool:
-        left_value = left.data(SORT_ROLE)
-        right_value = right.data(SORT_ROLE)
+        source = self.sourceModel()
+        if isinstance(source, HostTableModel):
+            # Straight from the entries: going through index.data() costs a
+            # Qt round trip (and rowCount/columnCount checks) per value,
+            # which dominated a live sort by a column every ping changes.
+            entries = source._entries
+            column = COLUMNS[left.column()]
+            left_value = column.sort_key(entries[left.row()])
+            right_value = column.sort_key(entries[right.row()])
+        else:
+            left_value = left.data(SORT_ROLE)
+            right_value = right.data(SORT_ROLE)
 
         # Qt reverses lessThan for a descending sort, so blanks are pushed the
         # other way here to keep them at the bottom either way.

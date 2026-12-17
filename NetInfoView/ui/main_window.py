@@ -6,6 +6,7 @@ import itertools
 import weakref
 import re
 import time
+from dataclasses import fields, replace
 
 from PyQt6.QtCore import QCoreApplication, QEvent, QObject, Qt, QTimer, QUrl
 from PyQt6.QtGui import (
@@ -67,6 +68,7 @@ from .repeat_ping_window import RepeatPingThread, RepeatPingWindow
 from .speedtest_window import SpeedTestThread, SpeedTestWindow
 from .snmp_test_window import SnmpTestWindow
 from .switch_panel_window import SwitchPanelThread, SwitchPanelWindow
+from .topology_window import TopologyWindow
 from .dns_check_window import DnsCheckThread, DnsCheckWindow
 from .tracepath_window import TracepathThread, TracepathWindow
 from .ping_graph import PingGraphWindow
@@ -409,6 +411,14 @@ class MainWindow(QMainWindow):
         )
         self.action_speed_test.triggered.connect(self.speed_test)
 
+        self.action_topology = QAction("T&opology…", self)
+        self.action_topology.setIconText("Topology")
+        self.action_topology.setToolTip(
+            "Draw the network's switches and what they're linked to, found over LLDP / CDP "
+            "from the selected switch"
+        )
+        self.action_topology.triggered.connect(self.topology)
+
         self.action_dns_check = QAction("&DNS Check", self)
         self.action_dns_check.setShortcut(QKeySequence("Ctrl+Shift+D"))
         self.action_dns_check.setToolTip(
@@ -558,6 +568,7 @@ class MainWindow(QMainWindow):
         self._add_table_separator()
         self._table.addAction(self.action_snmp_test)
         self._table.addAction(self.action_switch_ports)
+        self._table.addAction(self.action_topology)
         self._table.addAction(self.action_port_scan)
         self._add_table_separator()
 
@@ -1136,6 +1147,42 @@ class MainWindow(QMainWindow):
             window.start()
         return window
 
+    def topology(self) -> TopologyWindow:
+        """The Topology window (one at a time), starting from the selected
+        hosts with the communities from Settings; it reads when Discover
+        is pressed, or straight away when hosts are selected."""
+        from ..ping import snmp
+        hosts = list(dict.fromkeys(e.ip_address for e in self._selected_entries() if e.ip_address))
+        window = next(iter(self.findChildren(TopologyWindow)), None)
+        if window is None:
+            window = TopologyWindow(
+                ", ".join(hosts), [c.decode() for c in snmp.communities()], self,
+                settings=self.settings, open_switch_panel=self._switch_panel_for,
+            )
+        elif hosts:
+            window.host.setText(", ".join(hosts))
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        if hosts and not window.busy:
+            window.start()
+        return window
+
+    def _switch_panel_for(self, ip: str) -> SwitchPanelWindow:
+        """The Switch Panel of one switch (a node of the Topology)."""
+        from ..ping import snmp
+        window = SwitchPanelWindow(
+            ip, [c.decode() for c in snmp.communities()], self,
+            device_lookup=self._device_for_mac,
+            vendor_lookup=lambda mac: self._vendor_db.lookup(mac) or "",
+            settings=self.settings,
+        )
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        window.start()
+        return window
+
     def _device_for_mac(self, mac: str) -> str:
         """"ACC-PC-1 · 10.0.1.40" for the grid host with `mac`, else ""."""
         mac = mac.upper().replace("-", ":")
@@ -1206,8 +1253,20 @@ class MainWindow(QMainWindow):
     def _use_snmp_community(self, community: str) -> None:
         self.settings.snmp_community = community
         self.settings.save()
-        snmp.set_community(community)
+        self._share_snmp_community()
         self._retry_device_info()
+
+    def _share_snmp_community(self) -> None:
+        """Use the communities in Settings from now on, in the Switch Panel
+        and Topology windows open too, unless others were typed there."""
+        before = {c.decode() for c in snmp.communities()}
+        snmp.set_community(self.settings.snmp_community)
+        now = [c.decode() for c in snmp.communities()]
+        if set(now) == before:
+            return
+        for window in self.findChildren(SwitchPanelWindow) + self.findChildren(TopologyWindow):
+            if set(snmp.parse_communities(window.community.text())) == before:
+                window.community.setText(", ".join(now))
 
     def _retry_device_info(self) -> None:
         """Give every host that ran out of tries for its name or MAC another
@@ -1620,7 +1679,8 @@ class MainWindow(QMainWindow):
         self._model.dark_background = checked
         self._apply_palette()
         for window in (*self.findChildren(DnsCheckWindow), *self.findChildren(RouteMonitorWindow),
-                       *self.findChildren(PingGraphWindow), *self.findChildren(SwitchPanelWindow)):
+                       *self.findChildren(PingGraphWindow), *self.findChildren(SwitchPanelWindow),
+                       *self.findChildren(TopologyWindow)):
             window.apply_theme()
         if checked:  # open tool windows' drop-downs, as they'd get on opening
             for window in QApplication.topLevelWidgets():
@@ -1638,8 +1698,13 @@ class MainWindow(QMainWindow):
         dialog = OptionsDialog(self.settings, self, self._dont_fragment_supported)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        previous, self.settings = self.settings, dialog.result_settings()
-        snmp.set_community(self.settings.snmp_community)
+        updated = dialog.result_settings()
+        previous = replace(self.settings)
+        # Changed in place: the windows open now hold this same object.
+        for field in fields(previous):
+            setattr(self.settings, field.name, getattr(updated, field.name))
+        self.settings.save()  # now, not only on quitting
+        self._share_snmp_community()
         snmp_options = ("snmp_arp_routers", "snmp_community", "snmp_arp_auto")
         if any(getattr(previous, name) != getattr(self.settings, name) for name in snmp_options):
             # New routers to ask may find MACs for hosts that ran out of tries.
@@ -1956,6 +2021,8 @@ class MainWindow(QMainWindow):
         for window in self.findChildren(LldpCdpWindow):
             window.close()
         for window in self.findChildren(SwitchPanelWindow):
+            window.close()
+        for window in self.findChildren(TopologyWindow):
             window.close()
         for window in self.findChildren(PortScanWindow):
             window.close()
