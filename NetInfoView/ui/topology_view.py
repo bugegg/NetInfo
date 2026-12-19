@@ -20,12 +20,25 @@ from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QP
 from PyQt6.QtWidgets import QSizePolicy, QToolTip, QWidget
 
 from . import fonts, glyphs
-from ..ping.switch_ports import DISABLED, ERROR, NOT_CONNECTED, STORM, UPLINK, SwitchInfo
+from ..ping.switch_ports import DISABLED, ERROR, NOT_CONNECTED, STORM, SwitchInfo
 
 #: Where a kind of device goes: above the switches (the way out), among
 #: them, or under them.
 UPSTREAM = {"firewall", "router"}
 SWITCHES = {"switch"}
+
+#: The frames' colours, by how many hops their switch is from the core (over
+#: again after the last). No red or amber: those are links in trouble.
+LEVEL_COLORS = ("#64748b", "#0f9d76", "#8b5cf6", "#d9468f", "#0891b2", "#7c8a2e")
+
+#: A device's own colour, by kind: its tile here, its mark in the list.
+KIND_COLORS = {"switch": "#2563eb", "ap": "#10b981", "firewall": "#dc2626", "router": "#ea580c",
+               "wlc": "#0d9488", "server": "#8b5cf6", "nas": "#8b5cf6"}
+OTHER_COLOR = "#94a3b8"
+#: What's drawn with till the window gives its theme's.
+DEFAULT_COLORS = {"surface": "#ffffff", "ink": "#0f172a", "muted": "#64748b", "border": "#e2e8f0",
+                  "fill": "#eff4ff", "bg": "#fafbfd", "accent": "#2563eb", "core": "#0f172a",
+                  "line": "#94a3b8", "dots": "#d8dee8"}
 
 #: How bad a link's state is, worst last: the link takes its worst port's.
 _STATE_RANK = {ERROR: 4, STORM: 3, DISABLED: 2, NOT_CONNECTED: 1}
@@ -140,8 +153,9 @@ class Topology:
 class Group:
     """A frame in the grouped layout: a switch and all that's under it, the
     switches with more under them in frames of their own inside it."""
-    #: The switch it's named after, in the frame; "" for the devices
-    #: directly on a core switch (which is above the frames).
+    #: The switch it's named after, in the frame; "" for what's directly
+    #: on a core switch (which is above the frames), and for the switches
+    #: on another one with nothing drawn under them.
     head: str
     #: The switch it hangs off ("" when nothing above it is known).
     above: str
@@ -159,10 +173,21 @@ class Group:
     columns: list[tuple[float, list[str]]] = field(default_factory=list)
     #: The line to the frames inside: down at this x, along at this y.
     down: QPointF = field(default_factory=QPointF)
+    #: Its corner where the layout puts it, before any drag.
+    home: QPointF = field(default_factory=QPointF)
+
+    @property
+    def key(self) -> str:
+        """The same from one layout to the next."""
+        return self.head or f"on:{self.above}"
+
+    def devices(self) -> list[str]:
+        """Every device in it, those in the frames inside included."""
+        return list(self.rects) + [n for g in self.inside for n in g.devices()]
 
     def count(self) -> int:
         """How many devices are drawn under its switch."""
-        return len(self.items) + sum(1 + g.count() for g in self.inside)
+        return len(self.items) + sum(bool(g.head) + g.count() for g in self.inside)
 
 
 def build_topology(infos: list[SwitchInfo],
@@ -338,6 +363,17 @@ def levels(topo: Topology) -> dict[str, int]:
     return {n: lv - top for n, lv in level.items()}
 
 
+def _blend(color: str, ground: str, amount: float) -> QColor:
+    """`color` over `ground`, as solid as `amount` (0 to 1)."""
+    a, b = QColor(color), QColor(ground)
+    return QColor(*(round(y + (x - y) * amount) for x, y in
+                    zip(a.getRgb()[:3], b.getRgb()[:3])))
+
+
+def level_color(group: Group) -> str:
+    return LEVEL_COLORS[group.layer % len(LEVEL_COLORS)]
+
+
 def _rounded(points: list[QPointF], radius: float) -> QPainterPath:
     """A line through `points` with its corners rounded off."""
     path = QPainterPath(points[0])
@@ -362,7 +398,7 @@ class TopologyView(QWidget):
     toggled = pyqtSignal()
     #: A line (or its label) clicked.
     link_clicked = pyqtSignal(object)  # Edge
-    #: A node dragged somewhere (or every one put back).
+    #: A node or a frame dragged somewhere (or every one put back).
     moved = pyqtSignal()
     #: ⌘ / Ctrl + wheel or a pinch: zoom by this factor about this point
     #: (in the widget, as shown).
@@ -374,14 +410,19 @@ class TopologyView(QWidget):
 
     ZOOM_MIN, ZOOM_MAX = 0.25, 2.0
 
-    NODE_W, NODE_H, H_GAP, V_GAP, PAD = 168, 58, 22, 64, 20
+    NODE_W, NODE_H, H_GAP, V_GAP, PAD = 190, 52, 22, 64, 24
     #: Down a gap: the first lane, one lane to the next, a label's height.
     LANE_TOP, LANE, LABEL_H = 14, 7, 18
     #: Devices stacked under their switch: from how many, how many to a
     #: column, the room left of them for the bus, and between two.
     STACK_MIN, STACK_MAX, INDENT, STACK_GAP = 3, 8, 26, 24
     #: Grouped: a frame's title bar and padding.
-    GROUP_TITLE, GROUP_PAD = 26, 14
+    GROUP_TITLE, GROUP_PAD = 34, 10
+    #: Over a frame: the room for its line's label. Between two devices in
+    #: one that have no label of their own.
+    GROUP_TOP, CLOSE_GAP = 34, 8
+    #: The dots the diagram is drawn on, one to the next (as shown).
+    DOTS = 20
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -392,6 +433,10 @@ class TopologyView(QWidget):
         self.glyph_of: Callable[[str], str] = lambda kind: "devices"
         self.state_colors: dict[str, str] = {}
         self.colors: dict[str, str] = {}
+        #: The core switches: drawn darker than the others.
+        self._core: set[str] = set()
+        #: Room kept under the drawing (as shown) for what floats over it.
+        self.bottom_room = 0
         self.rects: dict[str, QRectF] = {}
         #: (edge, its upper / left end, the corners it goes through, which
         #: of the labels by its lower end it is), from the last layout.
@@ -413,14 +458,21 @@ class TopologyView(QWidget):
         #: Drawn as a frame per branch (set_grouped), and the frames.
         self.grouped = False
         self.groups: list[Group] = []
-        #: The levels there are: frames in frames, then (the last one) the
-        #: devices that aren't switches. How many to draw (None: all), the
+        self.groups_drawn = False
+        #: The levels there are: switches by how many hops they're from the
+        #: core, then (the last one) whatever isn't a switch. How many to draw (None: all), the
         #: switches with something under them left out by that (`cut`), and
         #: the ones opened all the same.
         self.levels = 0
         self.max_level: int | None = None
         self.opened: set[str] = set()
+        #: What each device hangs off, as laid out.
+        self._parent: dict[str, str | None] = {}
         self.cut: set[str] = set()
+        #: Those with something under them only because they were opened.
+        self._only_opened: set[str] = set()
+        #: How many devices each of those would show, or has under it.
+        self._cut_count: dict[str, int] = {}
         self._content_width = 0.0
         self.extra: set[int] = set()
         self.extra_hidden = 0
@@ -431,13 +483,19 @@ class TopologyView(QWidget):
         self._logical = QSize(0, 0)
         #: Nodes dragged by hand: their top left corners, kept until reset.
         self.pinned: dict[str, QPointF] = {}
+        #: Frames dragged by hand (by Group.key): how far from where the
+        #: layout (or the frame around it) puts them, kept until reset.
+        self.group_shift: dict[str, QPointF] = {}
+        #: The frame being dragged: (key, where the press was, its corner then).
+        self._group_drag: tuple[str, QPointF, QPointF] | None = None
         #: The node being dragged: (id, where the press was, its corner then),
-        #: and whether it has moved yet.
+        #: and whether it (or the frame) has moved yet.
         self._drag: tuple[str, QPointF, QPointF] | None = None
         self._dragging = False
         #: Where each port label was drawn, to click it.
         self._label_hits: list[tuple[QRectF, Edge]] = []
         self._available = 0
+        self._available_height = 0
         self._size = QSize(0, 0)
 
     # --- content ---
@@ -455,6 +513,18 @@ class TopologyView(QWidget):
         if width != self._available:
             self._available = width
             self._layout()
+
+    def set_available_height(self, height: int) -> None:
+        """The room there is down: the widget fills it, so the empty space
+        under a drawing less tall drags and zooms it too."""
+        if height != self._available_height:
+            self._available_height = height
+            self._fill_room()
+
+    def _fill_room(self) -> None:
+        height = (max(self._size.height() + self.bottom_room, self._available_height)
+                  if self.topology.nodes else 0)
+        self.resize(self._size.width(), height)
 
     def children(self, node_id: str) -> list[str]:
         """What hangs under a node: its neighbours a row lower."""
@@ -489,6 +559,8 @@ class TopologyView(QWidget):
         if node_id in self.cut:  # past the levels drawn: this one all the same
             self.opened.add(node_id)
             self.collapsed.discard(node_id)
+        elif node_id in self._only_opened:  # back in with the others
+            self.opened.discard(node_id)
         else:
             self.collapsed ^= {node_id}
         self._layout()
@@ -514,14 +586,48 @@ class TopologyView(QWidget):
         self.max_level = None
         self._layout()
 
+    def uplink_of(self, node_id: str) -> str | None:
+        """What a device hangs off, drawn or not."""
+        if self._parent.get(node_id):
+            return self._parent[node_id]
+        level = self._level
+        above = [m for m in self.topology.neighbors(node_id)
+                 if level.get(m, 0) < level.get(node_id, 0)]
+        return min(above, key=lambda m: level[m], default=None)
+
+    def reveal(self, node_id: str) -> None:
+        """Select a device, opening what it's hidden under if it is."""
+        if node_id not in self.topology.nodes:
+            return
+        self.current, self.current_edge = node_id, None
+        if node_id in self.rects:
+            self.update()
+            return
+        level, n = self._level, node_id
+        while above := [m for m in self.topology.neighbors(n) if level[m] < level[n]]:
+            n = min(above, key=lambda m: (m in self.collapsed, level[m]))
+            self.collapsed.discard(n)
+        self._layout()
+        if node_id not in self.rects:  # past the levels drawn
+            n = self._parent.get(node_id)
+            while n is not None:
+                self.opened.add(n)
+                n = self._parent.get(n)
+            self._layout()
+        if node_id not in self.rects:
+            self.expand_all()
+        self.toggled.emit()
+
     def _layout(self) -> None:
         topo = self.topology
         self.rects, self.routes, self.buses, self.groups = {}, [], [], []
-        self.levels, self.cut = 0, set()
+        self.groups_drawn = False
+        self.levels, self.cut, self._only_opened = 0, set(), set()
         if not topo.nodes:
             self._resize(QSize(0, 0))
             return
         level = self._level = levels(topo)
+        self._core = set(core_group(topo))
         self.collapsed &= set(topo.nodes)
         shown = self._shown = self._visible()
         near = {n: [m for m in topo.neighbors(n) if m in shown] for n in shown}
@@ -543,6 +649,7 @@ class TopologyView(QWidget):
             # Under an open one, when one it also hangs off is collapsed.
             parent[n] = min(above, key=lambda m: (m in self.collapsed, level[m], order(m)),
                             default=None)
+        self._parent = parent
         kids: dict[str, list[str]] = {n: [] for n in parent}
         for n, p in parent.items():
             if p is not None:
@@ -661,7 +768,8 @@ class TopologyView(QWidget):
         # The lines. Each leaves its upper end from the bottom and enters
         # its lower end from the top (both ends from the top when they're in
         # one row), at points spread along the edge in the order of where
-        # they go, so no two share one. A stack's devices hang off one bus.
+        # they go, so no two share one; all that go down from a node leave
+        # as one line. A stack's devices hang off one bus, off that line.
         # The tree's own lines, and the extra ones (a second uplink, a link
         # across to another switch) only when asked for: those are what
         # tangle a network's diagram, and each device's details list them.
@@ -704,7 +812,8 @@ class TopologyView(QWidget):
                 up.setdefault(u, []).append((center[v], k))
             up.setdefault(v, []).append((center[u], k))
         for n, leaves, buses in stacks:
-            down.setdefault(n, []).append((buses[0], ("stack", n)))
+            if not any(key == ("trunk", n) for _, key in down.get(n, [])):
+                down.setdefault(n, []).append((buses[0], ("trunk", n)))
         anchor: dict[tuple[str, object], float] = {}
         for side in (down, up):
             for n, ends in side.items():
@@ -762,9 +871,9 @@ class TopologyView(QWidget):
                 plans.append(("skip", k, u, v, ax, bx, trunk(u, ax, gx), last, gx))
         bus_runs = []
         for n, leaves, buses in stacks:
-            ax = anchor[(n, ("stack", n))]
-            run = [min([ax] + buses), max([ax] + buses), None]
-            runs.setdefault(row_of[n] + 1, []).append(run)
+            ax = anchor[(n, ("trunk", n))]
+            for x in buses:  # along with its other lines down, in one lane
+                run = trunk(n, ax, x)
             bus_runs.append((n, leaves, buses, ax, run))
         lanes: dict[int, int] = {}
         for gap, gap_runs in runs.items():  # runs that don't overlap share a lane
@@ -852,11 +961,15 @@ class TopologyView(QWidget):
         return gaps
 
     def _split_groups(self, pair: list[str], roots: list[str],
-                      kids: dict[str, list[str]], limit: int | None) -> list[Group]:
+                      kids: dict[str, list[str]]) -> list[Group]:
         """The groups, layer by layer: what's directly on each core switch
         and a group per switch next to it that has more under it; the
-        switches in those that have more again are the next layer's, up to
-        `limit` layers (and the ones opened past it)."""
+        switches in those that have more again are the next layer's. The
+        switches with nothing drawn under them (there's nothing, or it's
+        past the level shown) share one, a layer down from the switch they're on; devices that
+        aren't switches are right in their switch's."""
+        nodes = self.topology.nodes
+
         def branch(n: str) -> bool:  # collapsed, it stays a group
             return bool(kids[n]) or n in self.collapsed
 
@@ -866,24 +979,36 @@ class TopologyView(QWidget):
         heads += [(r, "", 0) for r in roots]
         while heads:
             head, above, layer = heads.pop(0)
-            below = [k for k in kids[head] if branch(k)
-                     and (limit is None or layer + 1 < limit or k in self.opened)]
-            group = Group(head, above, [k for k in kids[head] if k not in below], layer)
+            below = [k for k in kids[head] if branch(k)]
+            ends = [k for k in kids[head] if k not in below
+                    and (nodes[k].scanned or nodes[k].kind in SWITCHES)]
+            group = Group(head, above, [k for k in kids[head] if k not in below + ends], layer)
             if layer:
                 next(g for g in groups if g.head == above).inside.append(group)
             groups.append(group)
+            if ends:
+                group.inside.append(Group("", head, ends, layer + 1))
+                groups.append(group.inside[0])
             heads += [(k, head, layer + 1) for k in below]
         return groups
+
+    def labelled(self, leaf: str) -> bool:
+        """If a stacked device has its ports on it. In a frame only a
+        switch does: an access point's are in its details."""
+        node = self.topology.nodes[leaf]
+        return not self.groups_drawn or node.scanned or node.kind in SWITCHES
 
     def _fill_group(self, group: Group) -> None:
         """Place a group's devices in its frame (from 0, 0): the switch on
         top, the others in columns under it, then the frames inside it (laid
         out already) in a row."""
         pad, gap, rects = self.GROUP_PAD, self.H_GAP, group.rects
-        y = self.GROUP_TITLE + (self.LABEL_H + 8 if group.head else self.LABEL_H)
+        labelled = any(self.labelled(n) for n in group.items)
+        between = self.STACK_GAP if labelled else self.CLOSE_GAP
+        y = self.GROUP_TITLE + (10 if labelled and not group.head else 0)
         if group.head:
             rects[group.head] = QRectF(pad, y, self.NODE_W, self.NODE_H)
-            y += self.NODE_H + 30
+            y += self.NODE_H + (30 if labelled else 18)
         row = sum(g.rect.width() + gap for g in group.inside) - gap
         # As many columns as the row of frames is wide; STACK_MAX to one at most.
         count, step = len(group.items), self.INDENT + self.NODE_W + gap
@@ -894,13 +1019,13 @@ class TopologyView(QWidget):
             left = pad + len(group.columns) * step
             group.columns.append((left + self.INDENT / 2, members))
             for k, n in enumerate(members):
-                rects[n] = QRectF(left + self.INDENT, y + k * (self.NODE_H + self.STACK_GAP),
+                rects[n] = QRectF(left + self.INDENT, y + k * (self.NODE_H + between),
                                   self.NODE_W, self.NODE_H)
         right = max(r.right() for r in rects.values()) + pad
         bottom = max(r.bottom() for r in rects.values()) + pad
         if group.inside:
             group.down = QPointF(right - pad / 2, bottom)
-            bottom += self.LANE_TOP
+            bottom += self.GROUP_TOP
             x = float(pad)
             for g in group.inside:
                 g.rect.moveTo(x, bottom)
@@ -928,22 +1053,41 @@ class TopologyView(QWidget):
                 kids[n] = []
                 if on:
                     kids[parent[n]].append(n)
+        self._parent = parent
         roots = sorted((n for n in parent if parent[n] is None and n not in pair), key=order)
-        groups = self._split_groups(pair, roots, kids, None)
-        if len(groups) < 2:
+        groups = self._split_groups(pair, roots, kids)
+        if sum(not g.layer for g in groups) < 2 and not any(g.head and g.layer for g in groups):
             return False
-        def device(n: str) -> bool:  # an access point, a server, ...: the last level
-            node = topo.nodes[n]
-            return not node.scanned and node.kind not in SWITCHES | UPSTREAM
 
-        self.levels = groups[-1].layer + 1 + any(device(k) for own in kids.values() for k in own)
+        def device(n: str) -> bool:  # an access point, a firewall, ...: the last level
+            node = topo.nodes[n]
+            return not node.scanned and node.kind not in SWITCHES and not kids[n]
+
+        hops = {n: 0 for n in pair} | {n: 1 for n in roots}  # roots: not seen linked to the core
+        todo = list(hops)
+        while todo:
+            n = todo.pop()
+            hops.update((k, hops[n] + 1) for k in kids[n])
+            todo += kids[n]
+        self.levels = (max((h for n, h in hops.items() if not device(n)), default=0)
+                       + any(device(n) for n in hops))
         if self.max_level is not None and self.max_level < self.levels:
-            without = {n: [k for k in own if n in self.opened or not device(k)]
+            without = {n: [k for k in own if n in self.opened
+                           or (hops[k] <= self.max_level and not device(k))]
                        for n, own in kids.items()}
-            groups = self._split_groups(pair, roots, without, self.max_level)
-            self.cut = {k for g in groups for k in g.items if kids[k] or k in self.collapsed}
-            self.cut |= {n for n in pair + [g.head for g in groups if g.head]
-                         if len(without[n]) < len(kids[n])}
+            groups = self._split_groups(pair, roots, without)
+            there = pair + [n for g in groups for n in [g.head, *g.items] if n]
+            self.cut = {n for n in there if len(without[n]) < len(kids[n])}
+            self._only_opened = {n for n in self.opened & kids.keys() if all(
+                hops[k] > self.max_level or device(k) for k in kids[n])}
+
+            def under(n: str) -> int:
+                return sum(1 + under(k) for k in kids[n])
+
+            # One with some of its own drawn: the others. Else all under it.
+            self._cut_count = {n: len(kids[n]) - len(without[n]) if without[n] or n in pair
+                               else under(n) for n in self.cut}
+        self.groups_drawn = True
         for group in reversed(groups):  # the ones inside first
             self._fill_group(group)
             name, count = topo.nodes[group.head or group.above].name, group.count()
@@ -983,12 +1127,16 @@ class TopologyView(QWidget):
         for core in pair:
             if any(g.above == core for g in top_row):
                 lane_y[core] = y + self.LANE_TOP + len(lane_y) * self.LANE
-        y += 2 * self.LANE_TOP + len(lane_y) * self.LANE
+        y += self.LANE_TOP + self.GROUP_TOP + len(lane_y) * self.LANE
         x = middle - row_w / 2
         for g in top_row:
             g.rect.moveTo(x, y)
             x += g.rect.width() + self.H_GAP
         for g in groups:  # the outer ones first
+            g.home = g.rect.topLeft()
+            if g.key in self.group_shift:
+                at = g.home + self.group_shift[g.key]
+                g.rect.moveTo(max(0.0, at.x()), max(0.0, at.y()))
             at = g.rect.topLeft()
             for n, rect in g.rects.items():
                 rects[n] = rect.translated(at)
@@ -998,7 +1146,7 @@ class TopologyView(QWidget):
         y += max(g.rect.height() for g in top_row)
         self.groups = groups
 
-        # The lines. Into a frame's switch from above; out of it, to the
+        # The lines. Into a frame from above, over its switch; out of it, to the
         # frames inside, from its side and down past its devices.
         drawn: set[int] = set()
 
@@ -1008,7 +1156,7 @@ class TopologyView(QWidget):
             return edge
 
         out: dict[str, list[QPointF]] = {}  # switch -> its line down to its lane
-        into = {g.head: rects[g.head].left() + self.NODE_W * 0.4 for g in groups if g.head}
+        into = {g.head: rects[g.head].center().x() for g in groups if g.head}
         for g in groups:
             if g.inside:
                 mid = rects[g.head].center().y()
@@ -1023,19 +1171,35 @@ class TopologyView(QWidget):
                     x += 5
                 taken.append(x)
                 out[core] = [QPointF(x, rects[core].bottom()), QPointF(x, lane_y[core])]
+
+        def line_to(g: Group) -> list[QPointF]:
+            """The line from the switch above a dragged frame to over the
+            frame, wherever that is now."""
+            *start, lane = out[g.above]
+            run = g.rect.top() - self.GROUP_TOP
+            if len(start) == 1:  # a core switch: out of the side facing it
+                core = rects[g.above]
+                start = [QPointF(lane.x(), min(max(run, core.top()), core.bottom()))]
+            return start + [QPointF(lane.x(), run)]
+
         for g in groups:
-            if g.head and g.above:
+            if g.head and g.above and g.key in self.group_shift:
+                line = line_to(g)
+                self.routes.append((edge_between(g.above, g.head), g.above, line + [
+                    QPointF(into[g.head], line[-1].y()),
+                    QPointF(into[g.head], g.rect.top())], 0))
+            elif g.head and g.above:
                 self.routes.append((edge_between(g.above, g.head), g.above, out[g.above] + [
                     QPointF(into[g.head], lane_y[g.above]),
-                    QPointF(into[g.head], rects[g.head].top())], 0))
+                    QPointF(into[g.head], g.rect.top())], 0))
             if not g.columns:
                 continue
             owner = g.head or g.above
             if g.head:
                 x = g.rect.left() + g.columns[0][0]
                 trunk = [QPointF(x, rects[owner].bottom()), QPointF(x, rects[owner].bottom() + 10)]
-            else:  # on the core: down from its lane
-                trunk = out[owner]
+            else:  # down from the lane of the switch they're on
+                trunk = line_to(g) if g.key in self.group_shift else out[owner]
             columns = []
             for x, members in g.columns:
                 x += g.rect.left()
@@ -1043,7 +1207,7 @@ class TopologyView(QWidget):
                           [QPointF(x, rects[n].center().y()),
                            QPointF(rects[n].left(), rects[n].center().y())]) for n in members]
                 columns.append((QPointF(x, rects[members[-1]].center().y()), stubs))
-            self.buses.append((owner, trunk, trunk[1].y(), columns))
+            self.buses.append((owner, trunk, trunk[-1].y(), columns))
         for a, b in zip(pair, pair[1:]):
             if frozenset((a, b)) in edge_of:
                 mid = rects[a].center().y()
@@ -1054,6 +1218,8 @@ class TopologyView(QWidget):
             for i, n in enumerate(over):
                 x = rects[core].left() + 14 + (self.NODE_W - 28) * (i + 1) / (len(over) + 1)
                 down_x = rects[n].center().x() + 5
+                if len(above) == len(pair) == 1:  # one over the other: straight down
+                    down_x = x
                 run = rects[n].bottom() + self.LANE_TOP + above.index(n) * self.LANE
                 self.routes.append((edge_between(n, core), n, [
                     QPointF(down_x, rects[n].bottom()), QPointF(down_x, run), QPointF(x, run),
@@ -1073,6 +1239,7 @@ class TopologyView(QWidget):
         if on != self.grouped:
             self.grouped = on
             self.pinned.clear()
+            self.group_shift.clear()
             self._layout()
 
     # --- devices dragged by hand ---
@@ -1111,10 +1278,12 @@ class TopologyView(QWidget):
                     buses.append((n, trunk, y0, kept))
             self.routes, self.buses = routes, buses
             self.routes += self._straight_routes(free)
-            right = max(r.right() for r in self.rects.values()) + self.PAD
+        if pinned or self.group_shift:  # room for what's past the edge now
+            drawn = list(self.rects.values()) + [g.rect for g in self.groups]
+            right = max(r.right() for r in drawn) + self.PAD
             self._content_width = max(self._content_width, right)
             width = max(width, right)
-            height = max(height, max(r.bottom() for r in self.rects.values()) + self.PAD)
+            height = max(height, max(r.bottom() for r in drawn) + self.PAD)
         self._resize(QSize(int(width), int(height)))
 
     def _straight_routes(self, edges: list[Edge]) -> list[tuple[Edge, str, list[QPointF], int]]:
@@ -1170,8 +1339,9 @@ class TopologyView(QWidget):
             self._layout()
 
     def reset_layout(self) -> None:
-        """Every node back where the layout puts it."""
+        """Every node and frame back where the layout puts it."""
         self.pinned.clear()
+        self.group_shift.clear()
         self._layout()
         self.moved.emit()
 
@@ -1264,7 +1434,7 @@ class TopologyView(QWidget):
         self._logical = size
         size = QSize(int(size.width() * self.zoom), int(size.height() * self.zoom))
         self._size = size
-        self.resize(size)
+        self._fill_room()
         self.updateGeometry()
         self.update()
 
@@ -1304,6 +1474,14 @@ class TopologyView(QWidget):
         node_id = next((n for n, rect in self.rects.items() if rect.contains(pos)), None)
         return self.topology.nodes.get(node_id) if node_id else None
 
+    def group_at(self, pos: QPointF) -> Group | None:
+        """The frame whose title bar is at `pos`: what it's dragged by."""
+        for group in reversed(self.groups):  # the one drawn last, on top
+            r = group.rect
+            if QRectF(r.left(), r.top(), r.width(), self.GROUP_TITLE).contains(pos):
+                return group
+        return None
+
     def describe(self, node: Node) -> str:
         """The tooltip: the device itself (its links are in the details)."""
         lines = [node.name]
@@ -1329,26 +1507,23 @@ class TopologyView(QWidget):
         return font
 
     def _toggle_text(self, node_id: str) -> str:
-        head = any(g.head == node_id for g in self.groups)
         if node_id not in self.collapsed | self.cut:
-            return "− Hide" if head else "−"
-        count = self.hidden_under(node_id)
-        if node_id not in self.collapsed and not any(node_id in g.items for g in self.groups):
-            # Only its own devices are left out: those are what it shows.
-            count = sum(1 for n in self.children(node_id) if n not in self._shown)
-        return f"+ Show {count}" if head else f"+{count}"
+            return "−"
+        count = (self.hidden_under(node_id) if node_id in self.collapsed
+                 else self._cut_count[node_id])
+        return f"+{count}"
 
     def toggle_rect(self, node_id: str) -> QRectF | None:
         """The −/+ at a node's top right, when something hangs under it: on
         the title of the frame it heads, when grouped."""
         rect = self.rects.get(node_id)
-        if rect is None or not self.children(node_id):
+        if rect is None or not (self.children(node_id) or node_id in self.cut):
             return None
         for group in self.groups:
             if group.head == node_id:
                 width = QFontMetricsF(self._button_font()).horizontalAdvance(
-                    self._toggle_text(node_id)) + 16
-                return QRectF(group.rect.right() - 5 - width, group.rect.top() + 4, width, 18)
+                    self._toggle_text(node_id)) + 14
+                return QRectF(group.rect.right() - 8 - width, group.rect.top() + 8, width, 18)
             if node_id in group.items and node_id not in self.cut:
                 return None  # a firewall: what it leads to isn't under it here
         width = 18.0
@@ -1382,6 +1557,11 @@ class TopologyView(QWidget):
             self.update()
             self.clicked.emit(node)
             return
+        group = self.group_at(pos)  # before the line that goes in behind its title
+        if group is not None:
+            self._group_drag = (group.key, pos, group.rect.topLeft())
+            self._dragging = False
+            return
         edge = self.edge_at(pos)
         if edge is not None:
             self.select_edge(edge)
@@ -1408,16 +1588,35 @@ class TopologyView(QWidget):
             self._pan, self._panned = None, False
             self.setCursor(Qt.CursorShape.ArrowCursor)
             return
-        if self._drag is not None and event.button() == Qt.MouseButton.LeftButton:
+        dragged = self._drag is not None or self._group_drag is not None
+        if dragged and event.button() == Qt.MouseButton.LeftButton:
             if self._dragging:
                 self.moved.emit()
-            self._drag, self._dragging = None, False
+            elif self._group_drag is not None:  # just a click: as on nothing
+                self.clear_selection()
+                self.background_clicked.emit()
+            self._drag, self._group_drag, self._dragging = None, None, False
             self.setCursor(Qt.CursorShape.OpenHandCursor)
 
     def drag_to(self, node_id: str, top_left: QPointF) -> None:
         """Leave `node_id` with its top left corner at `top_left` (kept off
         the top and left edges), and run its lines to it."""
         self.pinned[node_id] = QPointF(max(0.0, top_left.x()), max(0.0, top_left.y()))
+        self._layout()
+
+    def drag_group(self, key: str, top_left: QPointF) -> None:
+        """Leave a frame with its top left corner at `top_left` (kept off
+        the top and left edges), all that's in it going along."""
+        group = next((g for g in self.groups if g.key == key), None)
+        if group is None:
+            return
+        corner = QPointF(max(0.0, top_left.x()), max(0.0, top_left.y()))
+        by = corner - group.rect.topLeft()
+        for n in group.devices():
+            if n in self.pinned:  # dragged by itself before: along too
+                at = self.pinned[n] + by
+                self.pinned[n] = QPointF(max(0.0, at.x()), max(0.0, at.y()))
+        self.group_shift[key] = corner - group.home
         self._layout()
 
     def mouseMoveEvent(self, event) -> None:
@@ -1430,15 +1629,16 @@ class TopologyView(QWidget):
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
                 self.panned.emit(shift)
             return
-        if self._drag is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            node_id, start, corner = self._drag
+        drag = self._drag or self._group_drag
+        if drag is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            what, start, corner = drag
             shift = self._logical_pos(event) - start
             if self._dragging or abs(shift.x()) + abs(shift.y()) > 4:
                 self._dragging = True
                 QToolTip.hideText()
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
-                self.drag_to(node_id, corner + shift)
-                return
+                (self.drag_to if self._drag else self.drag_group)(what, corner + shift)
+            return
         pos = self._logical_pos(event)
         button = self._button_at(pos)
         if button is not None:
@@ -1448,8 +1648,9 @@ class TopologyView(QWidget):
                               f"{verb} what's under {self.topology.nodes[button].name}", self)
             return
         node = self.node_at(pos)
-        edge = None if node else self.edge_at(pos)
-        self.setCursor(Qt.CursorShape.OpenHandCursor if node
+        group = None if node else self.group_at(pos)
+        edge = None if node or group else self.edge_at(pos)
+        self.setCursor(Qt.CursorShape.OpenHandCursor if node or group
                        else Qt.CursorShape.PointingHandCursor if edge
                        else Qt.CursorShape.ArrowCursor)
         if node is not None:
@@ -1467,35 +1668,57 @@ class TopologyView(QWidget):
         if state in (ERROR, STORM):
             return QColor(self.state_colors.get(state, "#e5484d"))
         if state in (NOT_CONNECTED, DISABLED):
-            return QColor(self.colors.get("muted", "#5f6673"))
-        return QColor(self.state_colors.get(UPLINK, "#1673ff"))
+            return QColor(self.color("muted"))
+        return QColor(self.color("line"))
+
+    def color(self, name: str) -> str:
+        return self.colors.get(name) or DEFAULT_COLORS[name]
+
+    def caption(self, group: Group) -> str:
+        """What a frame's title bar says: its switch, right under that,
+        has the name on it."""
+        count = group.count()
+        counted = f"{count} DEVICE{'S' if count != 1 else ''}"
+        if not group.head:
+            return f"{counted} ON {self.topology.nodes[group.above].name}"
+        return counted if count and group.head not in self.collapsed else "COLLAPSED"
 
     def paintEvent(self, event) -> None:
         if not self.rects:
             return
-        c = self.colors or {"surface": "#ffffff", "ink": "#16191f", "muted": "#5f6673",
-                            "border": "#e3e5e9", "fill": "#e3efff", "bg": "#f7f6f4"}
+        c = {**DEFAULT_COLORS, **self.colors}
+        accent = c["accent"]
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        area, step = event.rect(), self.DOTS
+        painter.setPen(QPen(QColor(c["dots"]), 1.6, cap=Qt.PenCapStyle.RoundCap))
+        painter.drawPoints([QPointF(x, y)
+                            for x in range(area.left() // step * step + step // 2, area.right() + 1, step)
+                            for y in range(area.top() // step * step + step // 2, area.bottom() + 1, step)])
         painter.scale(self.zoom, self.zoom)
         label_font = fonts.mono(QFont(self.font()))
         label_font.setPixelSize(10)
         metrics = QFontMetricsF(label_font)
         labels: list[tuple[QRectF, str, QColor, Edge]] = []
-        tint = QColor(self.state_colors.get(UPLINK, "#1673ff"))
-        tint.setAlpha(14)
+        # Solid, so a frame in another keeps its own level's colour; the one
+        # whose switch is selected stands out.
         for group in self.groups:
-            painter.setPen(QPen(QColor(c["border"]), 1.2))
-            painter.setBrush(tint)
+            if group.head and group.head == self.current:
+                painter.setPen(QPen(QColor(accent), 2))
+                painter.setBrush(QColor(c["fill"]))
+            else:
+                painter.setPen(QPen(_blend(level_color(group), c["bg"], 0.3), 1.2))
+                painter.setBrush(_blend(level_color(group), c["bg"], 0.07))
             painter.drawRoundedRect(group.rect, 12, 12)
-        halo = QColor(self.state_colors.get(UPLINK, "#1673ff"))
+        halo = QColor(accent)
         halo.setAlpha(70)
         if self.current_edge is not None:  # the selected line, glowing under
             painter.setPen(QPen(halo, 9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
                                 Qt.PenJoinStyle.RoundJoin))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             for edge, _, points, _ in self.routes:
                 if edge is self.current_edge:
-                    painter.drawPath(_rounded(points, 6))
+                    painter.drawPath(_rounded(points, 4))
             for _, _, _, columns in self.buses:
                 for _, stubs in columns:
                     for edge, _, points in stubs:
@@ -1506,35 +1729,34 @@ class TopologyView(QWidget):
             extra = id(edge) in self.extra and edge is not self.current_edge
             if extra:  # not the tree's: there, but in the background
                 color = QColor(color)
-                color.setAlphaF(0.4)
+                color.setAlphaF(0.5)
             pen = QPen(color, 1.2 if extra else min(1.6 + 0.8 * (len(edge.links) - 1), 4.0))
             if edge.state in (NOT_CONNECTED, DISABLED):
                 pen.setStyle(Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(_rounded(points, 6))
+            painter.drawPath(_rounded(points, 4))
             text = edge.label(upper)
             if text:
                 text = metrics.elidedText(text, Qt.TextElideMode.ElideMiddle, self.NODE_W - 8)
-                w = metrics.horizontalAdvance(text) + 12
+                w = metrics.horizontalAdvance(text) + 14
                 end = points[-1]
                 lower = self.rects[edge.b if upper == edge.a else edge.a]
                 if slot < 0:  # side by side: on the line, between them
                     x, y = (points[0].x() + end.x() - w) / 2, end.y()
                 else:
                     x = min(max(end.x() - w / 2, lower.left()), lower.right() - w)
-                    y = end.y() - 12 - slot * self.LABEL_H
+                    y = end.y() - 14 - slot * self.LABEL_H
                 labels.append((QRectF(x, y - 8, w, 16), text, color, edge))
         for _, trunk, y0, columns in self.buses:
             # The switch's line down, along to each column, down the column,
             # then a stub into each device in its own link's colour.
-            accent = QColor(self.state_colors.get(UPLINK, "#1673ff"))
-            painter.setPen(QPen(accent, 1.6))
-            xs = [trunk[0].x()] + [foot.x() for foot, _ in columns]
-            painter.drawLine(trunk[0], trunk[1])
-            painter.drawLine(QPointF(min(xs), y0), QPointF(max(xs), y0))
+            most = max((len(edge.links) for _, stubs in columns for edge, _, _ in stubs), default=1)
+            bus = QPen(QColor(c["line"]), min(1.6 + 0.8 * (most - 1), 4.0))  # as its widest stub
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             for foot, stubs in columns:
-                painter.drawLine(QPointF(foot.x(), y0), foot)
+                painter.setPen(bus)
+                painter.drawPath(_rounded([*trunk, QPointF(foot.x(), y0), foot], 4))
                 for edge, leaf, points in stubs:
                     color = self._edge_color(edge)
                     pen = QPen(color, min(1.6 + 0.8 * (len(edge.links) - 1), 4.0))
@@ -1542,61 +1764,60 @@ class TopologyView(QWidget):
                         pen.setStyle(Qt.PenStyle.DashLine)
                     painter.setPen(pen)
                     painter.drawLine(points[0], points[1])
-                    painter.setPen(QPen(accent, 1.6))
                     text = edge.label(next(n for n in (edge.a, edge.b) if n != leaf))
-                    if text:
+                    if text and self.labelled(leaf):
                         rect = self.rects[leaf]
                         text = metrics.elidedText(text, Qt.TextElideMode.ElideMiddle,
                                                   self.NODE_W - 20)
-                        w = metrics.horizontalAdvance(text) + 12
-                        labels.append((QRectF(rect.left() + 10, rect.top() - 8, w, 16), text, color, edge))
+                        w = metrics.horizontalAdvance(text) + 14
+                        labels.append((QRectF(rect.left() + 10, rect.top() - 11, w, 16), text, color, edge))
 
         name_font = QFont(self.font())
         name_font.setPixelSize(12)
         name_font.setWeight(QFont.Weight.DemiBold)
         ip_font = QFont(fonts.mono(QFont(self.font())))
         ip_font.setPixelSize(11)
+        title_font = QFont(name_font)
+        title_font.setPixelSize(11)
         name_metrics, ip_metrics = QFontMetricsF(name_font), QFontMetricsF(ip_font)
-        accent = self.state_colors.get(UPLINK, "#1673ff")
-        # Each frame's title, over the line that goes in behind it.
-        painter.setFont(name_font)
+        painter.setFont(title_font)
+        painter.setPen(QColor(c["muted"]))
         for group in self.groups:
-            bar = QRectF(group.rect.left(), group.rect.top(), group.rect.width(), self.GROUP_TITLE)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(c["fill"]))
-            painter.drawRoundedRect(bar, 12, 12)
-            painter.setPen(QColor(c["ink"]))
-            title = bar.adjusted(self.GROUP_PAD, 0, -self.GROUP_PAD, 0)
+            title = QRectF(group.rect.left(), group.rect.top(), group.rect.width(), self.GROUP_TITLE)
             button = self.toggle_rect(group.head) if group.head else None
-            if button is not None:
-                title.setRight(button.left() - 6)
-            text = group.title
-            if name_metrics.horizontalAdvance(text) > title.width():
-                name, dot, count = text.rpartition(" · ")  # the number stays: "B1_N1… · 7"
-                tail = dot + count.split()[0] if dot else ""
-                text = name_metrics.elidedText(
-                    name if dot else text, Qt.TextElideMode.ElideRight,
-                    title.width() - name_metrics.horizontalAdvance(tail)) + tail
-            painter.drawText(title, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+            title.setLeft(title.left() + self.GROUP_PAD + (0 if group.head else self.INDENT / 2 + 8))
+            title.setRight(button.left() - 6 if button else title.right() - self.GROUP_PAD)
+            painter.drawText(title, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                             QFontMetricsF(title_font).elidedText(
+                                 self.caption(group), Qt.TextElideMode.ElideRight, title.width()))
+        heads = {g.head for g in self.groups}
         # The one dragged (or picked) last, over any it's dropped on.
         on_top = self._drag[0] if self._drag else self.current
         for node_id, rect in sorted(self.rects.items(), key=lambda item: item[0] == on_top):
             node = self.topology.nodes[node_id]
-            selected = node_id == self.current
+            selected = node_id == self.current and node_id not in heads
+            tint = KIND_COLORS.get(node.kind, OTHER_COLOR)
             if node.scanned:
-                painter.setBrush(QColor(accent))
-                painter.setPen(QPen(QColor(c["ink"]), 2.5) if selected else Qt.PenStyle.NoPen)
-                ink, sub = QColor("#ffffff"), QColor("#dbe7ff")
+                fill = c["core"] if node_id in self._core else accent
+                painter.setBrush(QColor(fill))
+                painter.setPen(QPen(_blend(accent, c["ink"], 0.45), 2.5) if selected
+                               else Qt.PenStyle.NoPen)
+                ink, sub, icon_color = QColor("#ffffff"), QColor("#dbe4f5"), "#ffffff"
+                tile = _blend("#ffffff", fill, 0.12)
             else:
                 painter.setBrush(QColor(c["surface"]))
                 painter.setPen(QPen(QColor(accent if selected else c["border"]),
-                                    2.5 if selected else 1.2))
-                ink, sub = QColor(c["ink"]), QColor(c["muted"])
-            painter.drawRoundedRect(rect, 10, 10)
-            icon_color = "#ffffff" if node.scanned else accent if node.kind else c["muted"]
-            icon = glyphs.pixmap(self.glyph_of(node.kind), icon_color, 24)
-            painter.drawPixmap(QPointF(rect.left() + 12, rect.center().y() - 12), icon)
-            text_rect = rect.adjusted(46, 9, -10, -9)
+                                    2 if selected else 1.2))
+                ink, sub, icon_color = QColor(c["ink"]), QColor(c["muted"]), tint
+                tile = _blend(tint, c["surface"], 0.1)
+            painter.drawRoundedRect(rect, 9, 9)
+            square = QRectF(rect.left() + 10, rect.center().y() - 14, 28, 28)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(tile)
+            painter.drawRoundedRect(square, 7, 7)
+            painter.drawPixmap(square.topLeft() + QPointF(6, 6),
+                               glyphs.pixmap(self.glyph_of(node.kind), icon_color, 16))
+            text_rect = rect.adjusted(47, 7, -8, -7)
             painter.setFont(name_font)
             painter.setPen(ink)
             toggle = self.toggle_rect(node_id)
@@ -1612,7 +1833,7 @@ class TopologyView(QWidget):
                 painter.setPen(sub)
                 sub_text = ip_metrics.elidedText(sub_text, Qt.TextElideMode.ElideRight,
                                                  text_rect.width())
-                painter.drawText(QRectF(text_rect.left(), text_rect.top() + 20,
+                painter.drawText(QRectF(text_rect.left(), text_rect.top() + 19,
                                         text_rect.width(), 18),
                                  Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                                  sub_text)
@@ -1621,32 +1842,26 @@ class TopologyView(QWidget):
         self._label_hits = [(rect, edge) for rect, _, _, edge in labels]
         for rect, text, color, edge in labels:
             selected = edge is self.current_edge
-            painter.setPen(QPen(color, 2 if selected else 1))
+            trouble = edge.state in (ERROR, STORM)
+            painter.setPen(QPen(QColor(accent) if selected else color if trouble
+                                else QColor(c["border"]), 2 if selected else 1.2))
             painter.setBrush(QColor(c["fill"]) if selected else QColor(c["surface"]))
             painter.drawRoundedRect(rect, 8, 8)
             painter.setPen(QColor(c["ink"]))
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
         painter.setFont(self._button_font())
-        heads = {g.head for g in self.groups}
         for node_id in self.rects:
             toggle = self.toggle_rect(node_id)
             if toggle is None:
                 continue
-            node = self.topology.nodes[node_id]
-            collapsed = node_id in self.collapsed | self.cut
-            if node_id in heads:
-                painter.setBrush(QColor(accent) if collapsed else QColor(c["surface"]))
-                painter.setPen(QPen(QColor(accent), 1))
-                ink = QColor("#ffffff") if collapsed else QColor(accent)
-            elif node.scanned:
-                painter.setBrush(QColor("#ffffff") if collapsed else QColor(255, 255, 255, 50))
-                painter.setPen(Qt.PenStyle.NoPen)
-                ink = QColor(accent) if collapsed else QColor("#ffffff")
+            painter.setPen(Qt.PenStyle.NoPen)
+            on_color = self.topology.nodes[node_id].scanned and node_id not in heads
+            if node_id in self.collapsed | self.cut:  # how many it would show
+                painter.setBrush(QColor("#ffffff" if on_color else accent))
+                painter.drawRoundedRect(toggle, 8, 8)
+                ink = QColor(accent if on_color else "#ffffff")
             else:
-                painter.setBrush(QColor(accent) if collapsed else QColor(c["fill"]))
-                painter.setPen(Qt.PenStyle.NoPen)
-                ink = QColor("#ffffff") if collapsed else QColor(accent)
-            painter.drawRoundedRect(toggle, 8, 8)
+                ink = QColor("#ffffff" if on_color else c["muted"])
             painter.setPen(ink)
             painter.drawText(toggle, Qt.AlignmentFlag.AlignCenter, self._toggle_text(node_id))
         painter.end()

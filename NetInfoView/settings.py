@@ -66,7 +66,7 @@ class Settings:
     #: Also try the usual gateway addresses (.254 and .1) of each host's
     #: network, so no router has to be configured.
     snmp_arp_auto: bool = True
-    snmp_community: str = "public,s3cret_cc"
+    snmp_community: str = "public"
     #: Switch Panel: the community each switch last answered to, one
     #: "<ip> <community>" per line, tried first the next time.
     switch_communities: str = ""
@@ -88,7 +88,6 @@ class Settings:
 
     # -- grid ----------------------------------------------------------------
     display_mode: DisplayMode = DisplayMode.ALL
-    hide_disabled: bool = False
     mark_odd_even_rows: bool = True
     dark_background: bool = False
     always_on_top: bool = False

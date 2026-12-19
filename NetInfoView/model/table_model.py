@@ -163,13 +163,12 @@ class HostTableModel(QAbstractTableModel):
 
 
 class HostFilterProxy(QSortFilterProxyModel):
-    """Applies the View menu's display mode and the hide-disabled option."""
+    """Applies the display mode, search text and host tab."""
 
     def __init__(self) -> None:
         super().__init__()
         self.setSortRole(SORT_ROLE)
         self.display_mode = DisplayMode.ALL
-        self.hide_disabled = False
         self.search_text = ""
         #: Only hosts in this group (a host tab); None shows every host.
         self.group: str | None = None
@@ -196,10 +195,6 @@ class HostFilterProxy(QSortFilterProxyModel):
 
     def set_display_mode(self, mode: DisplayMode) -> None:
         self.display_mode = mode
-        self.invalidateFilter()
-
-    def set_hide_disabled(self, hide: bool) -> None:
-        self.hide_disabled = hide
         self.invalidateFilter()
 
     def sort(self, column: int, order=Qt.SortOrder.AscendingOrder) -> None:
@@ -240,8 +235,8 @@ class HostFilterProxy(QSortFilterProxyModel):
     def filterAcceptsRow(self, row: int, parent: QModelIndex) -> bool:
         # Qt re-asks about every row of each dataChanged, several times a
         # second; with nothing to filter out, answer before any lookups.
-        if (self.display_mode is DisplayMode.ALL and not self.hide_disabled
-                and not self.search_text and self.group is None):
+        if (self.display_mode is DisplayMode.ALL and not self.search_text
+                and self.group is None):
             return True
         source = self.sourceModel()
         entry = source.entry_at(row) if isinstance(source, HostTableModel) else None
@@ -257,8 +252,6 @@ class HostFilterProxy(QSortFilterProxyModel):
                 entry.serial, entry.model,
             )
         ):
-            return False
-        if self.hide_disabled and not entry.enabled:
             return False
         if self.display_mode is DisplayMode.ALL:
             return True

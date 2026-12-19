@@ -38,6 +38,11 @@ def window(qapp, tmp_path, monkeypatch):
         "NetInfoView.ping.device_info.port_scan.scan_many",
         lambda ip_by_key, ports=None, udp_ports=None: {key: [] for key in ip_by_key},
     )
+    # Export offers Downloads: never the real one.
+    (tmp_path / "Downloads").mkdir()
+    monkeypatch.setattr("NetInfoView.ui.main_window.QStandardPaths.writableLocation",
+                        lambda where: str(tmp_path / "Downloads"))
+    monkeypatch.setattr("NetInfoView.ui.main_window.show_in_folder", lambda path: None)
     # Likewise DNS names: no real queries to whatever DNS this machine uses.
     monkeypatch.setattr("NetInfoView.ping.dns_ptr.system_nameservers", lambda: [])
     monkeypatch.setattr("NetInfoView.ping.dns_ptr.lookup", lambda ip, servers=None: "")
@@ -1015,13 +1020,21 @@ def test_all_hosts_stays_the_first_tab(window):
 
 def test_export_button_saves_a_csv_file(window, monkeypatch, tmp_path):
     _entries_with_statuses(window, "10.0.0.1\n10.0.0.2\n")
-    target = tmp_path / "hosts"
+    shown = []
+    monkeypatch.setattr("NetInfoView.ui.main_window.show_in_folder", shown.append)
+    answers = [lambda offered: "", lambda offered: offered]  # Cancel, then Save
     monkeypatch.setattr(
         "NetInfoView.ui.main_window.QFileDialog.getSaveFileName",
-        lambda *args: (str(target), "CSV file (*.csv)"),
-    )
+        lambda parent, title, offered, filters: (answers.pop(0)(offered), filters))
     window._dashboard.export_button.click()
-    text = (tmp_path / "hosts.csv").read_text(encoding="utf-8-sig")
+    assert not shown and not list((tmp_path / "Downloads").iterdir())
+    assert window._dashboard.export_button.text() == "Export"
+    window._dashboard.export_button.click()
+    (path,) = (tmp_path / "Downloads").glob("NetInfoView-*.csv")
+    assert shown == [path] and window._dashboard.export_button.text() == "Saved ✓"
+    window._dashboard._export_label_timer.timeout.emit()
+    assert window._dashboard.export_button.text() == "Export"
+    text = path.read_text(encoding="utf-8-sig")
     assert "10.0.0.1" in text and "10.0.0.2" in text
     assert "," in text.splitlines()[0]
 
@@ -1034,3 +1047,42 @@ def test_the_window_keeps_its_hosts_between_runs(window, tmp_path):
     window._model.set_entries([])
     window.restore_saved_hosts(path)
     assert [e.host for e in window._model.entries()] == ["10.0.0.1", "10.0.0.2"]
+
+
+def test_export_button_saves_every_host_whatever_is_shown(window, tmp_path, monkeypatch):
+    import csv
+
+    from NetInfoView.model.columns import COLUMNS
+    from NetInfoView.ui import main_window
+    entries = _entries_with_statuses(window, "10.0.0.10\n10.0.0.2\n10.0.0.1")
+    for entry in entries:
+        entry.ip_address = entry.host
+    entries[0].group = "Office"
+    entries[1].cpu_usage = 95.0
+    entries[1].apply(PingResult(PingStatus.SUCCEEDED, 4))
+    window._proxy.sort([c.key for c in COLUMNS].index("ip_address"))
+    window._proxy.set_search_text("10.0.0.2")
+    window._table.selectRow(0)
+    assert window._proxy.rowCount() == 1 and window._selected_entries()
+    out = tmp_path / "all.csv"  # typed without the .csv
+    monkeypatch.setattr(main_window.QFileDialog, "getSaveFileName",
+                        lambda *args: (str(tmp_path / "all"), ""))
+    window.export_csv()
+    with open(out, encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert [row["IP address"] for row in rows] == ["10.0.0.1", "10.0.0.2", "10.0.0.10"]
+    # The columns as the grid has them: titles, order and texts.
+    assert list(rows[0])[:4] == ["Status", "IP address", "Hostname", "DNS Name"]
+    assert list(rows[0])[-4:] == ["Uptime", "CPU", "Memory", "Disk"]
+    assert "Host Name" not in rows[0] and "Open Ports" not in rows[0]
+    assert (rows[1]["CPU"], rows[1]["Status"], rows[1]["Latency"]) == ("95%", "Online", "4 ms")
+    assert rows[0]["Latency"] == ""
+    keys = [c.key for c in COLUMNS]
+    window._dashboard.set_column_visible(keys.index("open_ports"), True)
+    window._dashboard.set_column_visible(keys.index("vendor"), False)
+    header = window._table.horizontalHeader()
+    header.moveSection(header.visualIndex(keys.index("hostname")), 0)
+    titles = [c.title for c in window._dashboard.shown_columns()]
+    assert titles[:2] == ["Hostname", "Status"]
+    assert "Open Ports" in titles and "Vendor" not in titles
+    assert window._proxy.rowCount() == 1  # what's shown is left alone

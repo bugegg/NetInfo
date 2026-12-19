@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from PyQt6.QtWidgets import QApplication
-from PyQt6.QtCore import QObject, QPointF, QRectF, pyqtSignal
+from PyQt6.QtCore import QObject, QPoint, QPointF, QRectF, pyqtSignal
 from test_main_window import qapp, window  # noqa: F401
 
 from NetInfoView.ping.switch_ports import ERROR, Neighbor, PortInfo, SwitchInfo
@@ -176,8 +176,8 @@ def _segments(view):
         out += [(upper, a, b) for a, b in zip(points, points[1:])]
     for n, (owner, trunk, y0, columns) in enumerate(view.buses):
         key = owner
-        xs = [trunk[0].x()] + [foot.x() for foot, _ in columns]
-        out.append((key, trunk[0], trunk[1]))
+        xs = [trunk[-1].x()] + [foot.x() for foot, _ in columns]
+        out += [(key, a, b) for a, b in zip(trunk, trunk[1:])]
         out.append((key, QPointF(min(xs), y0), QPointF(max(xs), y0)))
         for foot, stubs in columns:
             out.append((key, QPointF(foot.x(), y0), foot))
@@ -220,7 +220,8 @@ def _campus():
     return tv.build_topology(infos, neighbor_kind)
 
 
-@pytest.mark.parametrize("topology, grouped", [(_big, False), (_big, True), (_campus, True)])
+@pytest.mark.parametrize("topology, grouped", [(_big, False), (_big, True), (_campus, False), (_campus, True),
+                                               (lambda: _floors(), True)])
 @pytest.mark.parametrize("available", [700, 1000, 1600])
 def test_lines_never_run_over_each_other_or_through_a_device(qapp, available, topology, grouped):
     view = tv.TopologyView()
@@ -249,6 +250,19 @@ def test_lines_never_run_over_each_other_or_through_a_device(qapp, available, to
     for n, a in enumerate(rects):
         for b in rects[n + 1:]:
             assert not a.intersects(b)
+
+
+def test_lines_down_from_a_switch_leave_as_one(qapp):
+    """One with switches of their own under it and a stack beside them: not
+    two lines down, side by side."""
+    view = tv.TopologyView()
+    view.set_available_width(1000)
+    view.set_topology(_campus())
+    core = "sw:10.0.0.1"
+    (bus,) = [b for b in view.buses if b[0] == core]
+    lines = [points for _, upper, points, _ in view.routes if upper == core]
+    assert len(lines) > 2
+    assert {(p[0].x(), p[1].y()) for p in lines} == {(bus[1][0].x(), bus[2])}
 
 
 def test_devices_stack_under_their_switch(qapp):
@@ -334,7 +348,7 @@ def test_window_follows_neighbor_switches(topology_window):
     assert not w.busy and w.button.text() == "Discover"
     topo = w.view.topology
     assert sum(n.scanned for n in topo.nodes.values()) == 2
-    assert "2 switches read" in w.status.text()
+    assert "<b>2</b>&nbsp;switches" in w.stats.text()
 
 
 def test_window_without_following_reads_only_the_one_typed(topology_window):
@@ -354,7 +368,7 @@ def test_window_stops_at_the_most_switches(topology_window):
     assert _FakeRead.started == ["10.0.0.1"]
     # It says so, and reads the rest when asked.
     assert w.view.skipped == {"10.0.0.2"}
-    assert "limit of 1 reached: 1 more not read" in w.status.text()
+    assert "1 past the limit" in w.status.text()
     assert w.more_button.isVisibleTo(w) and w.more_button.text() == "Read 1 more"
     assert "past the switch limit" in w.view.describe(w.view.topology.nodes["n:acc1"])
     w.more_button.click()
@@ -373,7 +387,7 @@ def test_window_clicks_and_saves(topology_window, tmp_path):
     w = topology_window
     w.start()
     w._clicked(w.view.topology.nodes["n:fw1"])
-    assert w.detail_title.text() == "fw1" and "port1" in w.detail.text()
+    assert w.detail_title.text() == "fw1" and "port1" in w.neighbors.links[0]
     w._activated(w.view.topology.nodes["sw:10.0.0.2"])
     assert w.opened == ["10.0.0.2"]
     assert w.save_image(str(tmp_path / "topology.png"))
@@ -598,6 +612,129 @@ def test_details_hide_till_something_is_clicked(topology_window):
     assert w.side.isVisible()
 
 
+def _listed(w):
+    return [i.text(0) for i in w.devices._items.values() if not i.isHidden()]
+
+
+def test_every_device_found_is_listed_and_searched(topology_window):
+    w = topology_window
+    w.start()
+    w.show()
+    qapp = QApplication.instance()
+    assert len(_listed(w)) == len(w.view.topology.nodes)  # as they're found
+    w.view.set_topology(_campus())
+    w.devices.set_topology(w.view.topology)
+    w._toggled()
+    assert len(_listed(w)) == len(w.view.topology.nodes) and w.devices.isVisible()
+    assert w.devices.tree.topLevelItem(0).text(0) == "Switches"
+    w.devices.search.setText("lap leaf")
+    assert _listed(w) == []
+    w.devices.search.setText("lap3")
+    assert _listed(w) == ["LAP3-0", "LAP3-1"] and w.devices.count.text().startswith("2 of ")
+    # Past the level drawn: picked, its branch opens, and it's in view.
+    w.view.set_level(1)
+    ids = {n.name: n.id for n in w.view.topology.nodes.values()}
+    assert ids["LAP3-0"] not in w.view.rects
+    w.devices.search.returnPressed.emit()
+    for _ in range(3):
+        qapp.processEvents()
+    assert w.view.current == ids["LAP3-0"] and w.detail_title.text() == "LAP3-0"
+    assert ids["LAP3-0"] in w.view.rects and ids["LAP2-0"] not in w.view.rects
+    spot = w.view.rects[ids["LAP3-0"]].center() * w.view.zoom
+    assert w.scroll.viewport().rect().contains(w.view.mapTo(w.scroll.viewport(), spot.toPoint()))
+    # Hidden by hand: opened again. Picked in the diagram: marked in the list.
+    w.devices.search.clear()
+    w.view.set_level(99)
+    w.view.toggle(ids["DIST"])
+    w._picked(w.view.topology.nodes[ids["LAP1-0"]])
+    assert ids["LAP1-0"] in w.view.rects and w.devices.current() == ids["LAP1-0"]
+    w._clicked(w.view.topology.nodes[ids["DIST"]])
+    assert w.devices.current() == ids["DIST"]
+    w.hide_detail()
+    assert w.devices.current() is None and w.view.current is None
+    # A heading folds, and stays so when there's more; a neighbour is gone to.
+    top = w.devices.tree.topLevelItem(0)
+    w.devices._clicked(top)
+    assert not top.isExpanded()
+    w.devices.set_topology(w.view.topology)
+    assert not w.devices.tree.topLevelItem(0).isExpanded()
+    w._clicked(w.view.topology.nodes[ids["LEAF-0"]])
+    assert w.neighbors.links[0][1] == "BRANCH-0"  # what it hangs off first
+    assert not w.open_button.isHidden() and w.detail_ip.text() == "10.0.0.14"
+    w.open_button.click()
+    assert w.opened == ["10.0.0.14"]
+    w.neighbors.picked.emit(ids["LAP0-1"])
+    assert w.view.current == ids["LAP0-1"] and w.open_button.isHidden()
+
+
+def test_the_limit_takes_any_number(qapp):
+    from NetInfoView.ui.topology_widgets import LimitBox
+    box = LimitBox(100)
+    box.setValue(137)
+    assert box.value() == 137 and box.currentText() == "Up to 137 switches"
+    assert [box.itemData(i) for i in range(box.count())] == [10, 25, 50, 100, 137, 200, 500]
+
+
+def test_reveal_in_the_plain_tree(qapp):
+    view = tv.TopologyView()
+    view.set_topology(_campus())
+    ids = {n.name: n.id for n in view.topology.nodes.values()}
+    view.toggle(ids["CORE"])
+    view.toggle(ids["BRANCH-1"])
+    view.reveal(ids["DEV1-0"])
+    assert ids["DEV1-0"] in view.rects and view.current == ids["DEV1-0"]
+
+
+def test_a_long_status_does_not_widen_the_window(topology_window):
+    w = topology_window
+    w.start()
+    w.resize(1280, 800)
+    w.details_button.setChecked(True)
+    w.show()
+    QApplication.instance().processEvents()
+    narrowest = w.minimumSizeHint().width()
+    w.more_button.show()
+    w.failed = {f"10.0.9.{i}": "timed out" for i in range(4)}
+    w._update_status()
+    w.status.say(w.status.text() * 5, "warn", w.status.toolTip())
+    QApplication.instance().processEvents()
+    assert w.minimumSizeHint().width() <= max(narrowest, 1280) and w.width() == 1280
+    assert "10.0.9.3: timed out" in w.status.toolTip()
+
+
+def test_the_empty_space_under_the_diagram_drags_and_zooms_it(topology_window, tmp_path):
+    w = topology_window
+    w.start()
+    w.resize(700, 1200)
+    w.show()
+    qapp = QApplication.instance()
+    w.view.set_topology(_campus())
+    w.view.set_grouped(False)
+    qapp.processEvents()
+    viewport, bar = w.scroll.viewport(), w.scroll.horizontalScrollBar()
+    # Wider than the window, and not as tall.
+    w.set_zoom(1.3 * viewport.width() / w.view._content_width)
+    qapp.processEvents()
+    below = QPoint(viewport.width() // 2, viewport.height() - 4)
+    assert w.view.sizeHint().height() < below.y()  # nothing's drawn there
+    assert viewport.childAt(below) is w.view
+    assert w.view.height() == viewport.height() and not w.scroll.verticalScrollBar().maximum()
+    from PyQt6.QtGui import QImage
+    assert w.save_image(str(tmp_path / "t.png"))  # the picture is of the drawing only
+    drawing = w.view.sizeHint().height() * w.view.devicePixelRatioF()
+    assert abs(QImage(str(tmp_path / "t.png")).height() - drawing) <= 1
+    bar.setValue(0)
+    at = QPointF(w.view.mapFrom(viewport, below)) / w.view.zoom
+    assert bar.maximum() > 0
+    _mouse(w.view, "press", at)
+    _mouse(w.view, "move", at - QPointF(40, 0) / w.view.zoom)
+    _mouse(w.view, "release", at - QPointF(40, 0) / w.view.zoom)
+    assert bar.value() > 0
+    w.resize(700, 700)  # it goes with the window
+    qapp.processEvents()
+    assert w.view.height() == max(viewport.height(), w.view.sizeHint().height())
+
+
 def test_dragging_empty_space_pans(topology_window):
     w = topology_window
     w.start()
@@ -682,9 +819,9 @@ def test_window_extra_links_button(topology_window):
     w.start()
     hidden = w.view.extra_hidden
     if hidden:
-        assert f"{hidden} extra not drawn" in w.status.text()
+        assert f"<b>{hidden}</b>&nbsp;extra link" in w.stats.text()
     w.extra_button.click()
-    assert w.view.show_extra and "extra not drawn" not in w.status.text()
+    assert w.view.show_extra and not w.view.extra_hidden
 
 
 def test_window_shows_that_it_is_searching(topology_window, monkeypatch):
@@ -697,7 +834,7 @@ def test_window_shows_that_it_is_searching(topology_window, monkeypatch):
     assert w.spinner.isVisibleTo(w) and w.searching.isVisibleTo(w)
     assert "10.0.0.1" in w.searching_label.text()
     w._reading["10.0.0.1"].done.emit(_core())  # leads to 10.0.0.2
-    assert w.status.text().startswith("Searching… 1 of 2 done · 1 switch read")
+    assert w.status.text() == "Searching… 1 of 2 done" and "1</b>&nbsp;switch&" in w.stats.text()
     assert w.spinner.isVisibleTo(w) and not w.searching.isVisibleTo(w)
     w._reading["10.0.0.2"].done.emit(_access())
     assert "Searching" not in w.status.text() and not w.spinner.isVisibleTo(w)
@@ -721,7 +858,7 @@ def test_a_device_says_what_it_was_heard_over(topology_window):
     node = w.view.topology.nodes["n:fw1"]
     assert "Heard over LLDP and CDP" in w.view.describe(node)
     w._clicked(node)
-    assert "Heard over" in w.detail.text() and "LLDP and CDP" in w.detail.text()
+    assert "Discovered" in w.detail.text() and "LLDP and CDP" in w.detail.text()
 
 
 def test_groups_are_a_frame_per_branch(qapp):
@@ -760,6 +897,94 @@ def test_groups_are_a_frame_per_branch(qapp):
     assert any(g.title.startswith("FLOOR-2") for g in view.groups)
     view.set_grouped(False)
     assert not view.groups
+
+
+def _floors():
+    """A core, a switch on it with ten that have nothing under them, one
+    with an access point, and an access point of its own."""
+    links = [("CORE", "DIST"), ("CORE", "OTHER"), ("DIST", "BRANCH")]
+    topo = _star(*links, *(("DIST", f"END-{i}") for i in range(10)), ("BRANCH", "AP-1"), ("DIST", "AP-2"))
+    for node in topo.nodes.values():
+        if node.name.startswith("AP-"):
+            node.scanned, node.kind = False, "access-point"
+    return topo
+
+
+def test_switches_with_nothing_under_them_share_a_frame_of_their_level(qapp):
+    view = tv.TopologyView()
+    view.set_available_width(1400)
+    view.set_topology(_floors())
+    view.set_grouped(True)
+    frames = {g.title.split(" · ")[0]: g for g in view.groups}
+    ends, dist, branch = frames["On DIST"], frames["DIST"], frames["BRANCH"]
+    names = [view.topology.nodes[n].name for n in ends.rects]
+    assert sorted(names) == [f"END-{i}" for i in range(10)]
+    assert ends.layer == branch.layer == 1 and ends in dist.inside
+    assert dist.rect.contains(ends.rect) and not ends.rect.intersects(branch.rect)
+    assert ends.title == "On DIST · 10 devices" and dist.title == "DIST · 13 devices"
+    # What isn't a switch has no frame: it's right in its switch's.
+    assert [view.topology.nodes[n].name for n in dist.items + branch.items] == ["AP-2", "AP-1"]
+    drawn = {id(x[0]) for x in view.routes} | {id(s[0]) for b in view.buses for _, c in b[3] for s in c}
+    assert drawn == {id(e) for e in view.topology.edges}
+    view.drag_group(ends.key, QPointF(900, 700))  # its line follows
+    assert next(g for g in view.groups if g.key == ends.key).rect.topLeft() == QPointF(900, 700)
+    view.grab()
+
+
+def test_dragging_a_group_by_its_title_takes_all_of_it_along(qapp):
+    view = tv.TopologyView()
+    view.set_available_width(1400)
+    view.set_topology(_campus())
+    view.set_grouped(True)
+    ids = {n.name: n.id for n in view.topology.nodes.values()}
+
+    def group(name):
+        return next(g for g in view.groups if g.head == ids[name])
+
+    dist = group("DIST")
+    inside = set(dist.devices())
+    assert {ids["BRANCH-3"], ids["LEAF-3"]} <= inside
+    own = dist.items[0]  # one dragged by itself before goes along too
+    view.drag_to(own, view.rects[own].topLeft() + QPointF(5, 7))
+    before = {n: QRectF(r) for n, r in view.rects.items()}
+    moved, background = [], []
+    view.moved.connect(lambda: moved.append(1))
+    view.background_clicked.connect(lambda: background.append(1))
+    # On its title, over the line that goes in behind it.
+    start = QPointF(before[dist.head].left() + view.NODE_W * 0.5, dist.rect.top() + 10)
+    _mouse(view, "press", start)
+    _mouse(view, "move", start + QPointF(2, 1))
+    _mouse(view, "release", start + QPointF(2, 1))  # a click: nothing moves
+    assert not view.group_shift and background == [1] and not moved
+    by = QPointF(300, 900)
+    _mouse(view, "press", start)
+    _mouse(view, "move", start + by)
+    _mouse(view, "release", start + by)
+    assert moved == [1] and background == [1]
+    for n, rect in view.rects.items():
+        assert rect == (before[n].translated(by) if n in inside else before[n]), n
+    assert group("DIST").rect.contains(group("BRANCH-3").rect)
+    assert view.width() >= group("DIST").rect.right()
+    assert view.height() >= group("DIST").rect.bottom()
+    # One inside it, by itself, then kept through a new reading.
+    view.drag_group(ids["LEAF-3"], QPointF(10, 10))
+    view.set_topology(_campus())
+    assert group("LEAF-3").rect.topLeft() == QPointF(10, 10)
+    # Every line still goes straight up, down or across, and ends on its device.
+    for edge, _, points, _ in view.routes:
+        if edge.a not in view.pinned and edge.b not in view.pinned:
+            assert all(abs(a.x() - b.x()) < .01 or abs(a.y() - b.y()) < .01
+                       for a, b in zip(points, points[1:]))
+        ends = [view.rects[n] for n in (edge.a, edge.b)]  # or on its frame
+        ends += [g.rect for g in view.groups if g.head in (edge.a, edge.b)]
+        assert any(r.adjusted(-1, -1, 1, 1).contains(points[-1]) for r in ends)
+    # The devices right on the core, above it: the bus follows.
+    view.drag_group("on:" + ids["CORE"], QPointF(0, -50))
+    frame = next(g for g in view.groups if not g.head)
+    assert frame.rect.topLeft() == QPointF(0, 0)
+    view.grab()
+    view.reset_layout()
+    assert not view.group_shift and view.rects[own] == before[own].translated(-5, -7)
 
 
 def test_fit_zooms_back_in_after_zooming_out(qapp):
@@ -876,12 +1101,26 @@ def test_hide_and_show_per_frame(qapp):
     _mouse(view, "press", button.center())
     assert everything - set(view.rects) == {n for n in everything if n.startswith(("n:dev0", "n:lap0"))
                                             or view.topology.nodes[n].name == "LEAF-0"}
-    assert view._toggle_text(branch.head) == "+ Show 11" and head("BRANCH-0").title == "BRANCH-0"
+    assert view._toggle_text(branch.head) == "+11" and head("BRANCH-0").title == "BRANCH-0"
     view.expand_all()
     assert set(view.rects) == everything and toggled == [1]
     # The plain tree keeps its own small buttons.
     view.set_grouped(False)
     assert view._toggle_text(branch.head) == "−"
+
+
+def test_each_level_has_its_own_frame_colour(qapp):
+    view = tv.TopologyView()
+    view.set_grouped(True)
+    view.set_topology(_campus())
+    image = view.grab().toImage()
+    scale = image.devicePixelRatio()
+    seen: dict[int, set[str]] = {}
+    for g in view.groups:  # just in from the title's right end, below the button
+        spot = QPointF(g.rect.left() + 5, g.rect.top() + 15) * scale
+        seen.setdefault(g.layer, set()).add(image.pixelColor(spot.toPoint()).name())
+    assert sorted(seen) == [0, 1, 2] and all(len(colours) == 1 for colours in seen.values())
+    assert len(set.union(*seen.values())) == 3
 
 
 def test_fewer_levels(qapp):
@@ -893,28 +1132,54 @@ def test_fewer_levels(qapp):
     everything = set(view.rects)
     names = {n.name: n.id for n in view.topology.nodes.values()}
     assert (view.level(), view.levels, view.anything_hidden()) == (4, 4, False)
-    # The last level is the devices that aren't switches; firewalls stay.
+    # The last level is whatever isn't a switch (but the core's own way out).
     view.set_level(3)
-    left = {view.topology.nodes[n].kind for n in view.rects}
-    assert left == {"switch", "firewall"}
-    assert sum(view.topology.nodes[n].kind == "switch" for n in view.rects) == 20
+    left = {n for n in view.rects if view.topology.nodes[n].kind != "switch"}
+    assert left == {"n:fw-0"} and len(view.rects) == 21
     dist, branch, leaf = names["DIST"], names["BRANCH-0"], names["LEAF-0"]
-    assert leaf in next(g.items for g in view.groups if g.head == branch)
-    assert view._toggle_text(leaf) == "+2" and view._toggle_text(branch) == "+ Show 8"
-    assert view._toggle_text(dist) == "− Hide"  # nothing of its own left out
+    # One with nothing of its own drawn is in a frame of its level.
+    frames = {g.key: g for g in view.groups}
+    assert frames["on:" + branch].layer == 2 and frames["on:" + branch] in frames[branch].inside
+    assert frames["on:" + branch].items == [leaf] and leaf not in frames
+    assert view._toggle_text(leaf) == "+2" and view._toggle_text(branch) == "+8"
+    assert view._toggle_text(dist) == "+1"  # its firewall
     assert view.grab().width() > 0
     # One opened on its own, the others not.
     _mouse(view, "press", view.toggle_rect(branch).center())
     assert "n:dev0-0" in view.rects and "n:dev1-0" not in view.rects
     _mouse(view, "press", view.toggle_rect(leaf).center())
     assert "n:lap0-0" in view.rects and "n:lap1-0" not in view.rects
-    # Fewer: a switch past the level in its switch's frame, saying what it hides.
+    # A level is a hop from the core: two of them, then one.
+    view.set_level(2)
+    def together():
+        return {view.topology.nodes[n].name for g in view.groups if g.key == "on:" + dist for n in g.items}
+    branches = {f"BRANCH-{i}" for i in range(4)}
+    assert together() == branches  # with or without more under them, in one frame
+    assert view._toggle_text(branch) == "+11" and leaf not in view.rects
+    _mouse(view, "press", view.toggle_rect(branch).center())  # opened: its own frame
+    assert together() == branches - {"BRANCH-0"} and view._toggle_text(branch) == "−"
+    _mouse(view, "press", view.toggle_rect(branch).center())  # and back in with them
+    assert together() == branches and leaf not in view.rects
     view.set_level(0)
     assert view.level() == 1 and view.anything_hidden()
-    assert branch in next(g.items for g in view.groups if g.head == dist)
-    assert view._toggle_text(branch) == "+11" and leaf not in view.rects
+    shown = {view.topology.nodes[n].name for n in view.rects}
+    assert shown == {"CORE", "FW-0", "DIST"} | {f"FLOOR-{i}" for i in range(10)}
+    _mouse(view, "press", view.toggle_rect(dist).center())  # opened: its own, no further
+    assert branch in view.rects and "n:edge-fw-0" in view.rects and leaf not in view.rects
     view.set_level(99)
     assert set(view.rects) == everything and not view.anything_hidden()
+    view.toggle(dist)  # opened before, at a lower level: Hide still hides it
+    assert branch not in view.rects
+
+
+def test_a_switch_with_nothing_under_it_is_a_hop_too(qapp):
+    view = tv.TopologyView()
+    view.set_grouped(True)
+    topo = _star(("CORE", "A"), ("CORE", "B"), ("A", "A1"), ("B", "B1"))
+    view.set_topology(topo)
+    assert view.levels == 2  # switches only: no level for other devices
+    view.set_level(1)
+    assert {topo.nodes[n].name for n in view.rects} == {"CORE", "A", "B"}
 
 
 def test_devices_on_the_core_are_the_last_level_too(qapp):
@@ -956,7 +1221,7 @@ def test_a_switch_on_two_goes_under_the_open_one(qapp):
     ids = {n.name: n.id for n in topo.nodes.values()}
 
     def frame_of(name):
-        return next(g.head for g in view.groups if ids[name] in g.items)
+        return next(g.head or g.above for g in view.groups if ids[name] in g.items)
     assert frame_of("BOTH") == ids["A"]
     view.toggle(ids["A"])
     assert frame_of("BOTH") == ids["B"] and ids["A1"] not in view.rects

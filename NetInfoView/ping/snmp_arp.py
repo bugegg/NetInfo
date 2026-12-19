@@ -54,7 +54,8 @@ def parse_routers(text: str) -> list[str]:
 
 def guess_gateways(ips: list[str]) -> list[str]:
     """The likely gateways of the /24 each of `ips` is in (.254, then .1),
-    for when no router is configured: the usual places a router sits."""
+    for when no router is configured: the usual places a router sits. One of
+    `ips` may be among them: a router's own address is in its ARP table."""
     gateways: list[str] = []
     for ip in ips:
         try:
@@ -65,7 +66,7 @@ def guess_gateways(ips: list[str]) -> list[str]:
             continue
         for host in GATEWAY_HOSTS:
             gateway = str(network.network_address + host)
-            if gateway != ip and gateway not in gateways:
+            if gateway not in gateways:
                 gateways.append(gateway)
     return gateways
 

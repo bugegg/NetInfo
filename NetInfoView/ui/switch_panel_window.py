@@ -14,13 +14,18 @@ from collections import deque
 from collections.abc import Callable
 
 from PyQt6.QtCore import (
-    QEvent, QModelIndex, QPointF, QRectF, QSize, QSortFilterProxyModel, Qt, QThread, QTimer, pyqtSignal,
+    QEvent, QModelIndex, QPoint, QPointF, QRect, QRectF, QSize, QSizeF, QSortFilterProxyModel, Qt,
+    QThread, QTimer, pyqtSignal,
 )
 import time
-from PyQt6.QtGui import QAction, QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QStandardItem, QStandardItemModel
+from PyQt6.QtGui import (
+    QAction, QBrush, QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QStandardItem,
+    QStandardItemModel,
+)
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QButtonGroup,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -35,6 +40,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QScrollArea,
     QSizePolicy,
+    QStackedWidget,
     QTableView,
     QToolButton,
     QToolTip,
@@ -43,7 +49,11 @@ from PyQt6.QtWidgets import (
 )
 
 from . import fonts, glyphs
-from .dashboard import BLUE, theme_colors
+from .panel_theme import logo_tile, palette
+from .switch_panel_widgets import (
+    ChipField, FloatingCard, PortChip, Tab, TagDelegate, WrapText, square,
+)
+from .topology_widgets import Pill, field
 from ..ping import snmp, switch_ports
 from ..ping.switch_ports import (
     CONNECTED, DISABLED, ERROR, NOT_CONNECTED, STATE_LABELS, STORM, UPLINK, PortInfo, SwitchInfo,
@@ -52,14 +62,14 @@ from .threads import retire, track
 
 #: Box colour per state (the panel is always dark, like the hardware).
 STATE_COLORS = {
-    CONNECTED: "#1f9d48",
-    UPLINK: "#1673ff",
-    ERROR: "#e5484d",
-    STORM: "#f5a524",
-    NOT_CONNECTED: "#5a6372",
-    DISABLED: "#0b1220",
+    CONNECTED: "#12b76a",
+    UPLINK: "#2563eb",
+    ERROR: "#ef4444",
+    STORM: "#f59e0b",
+    NOT_CONNECTED: "#334155",
+    DISABLED: "#0f172a",
 }
-PANEL_COLOR = "#16203a"
+PANEL_COLOR = "#0f172a"
 #: More MACs than this on a port are counted, not listed by name.
 LIST_MACS = 12
 #: MACs listed in the port detail; the rest are in the MAC table.
@@ -84,16 +94,19 @@ ERROR_HOLD_SECONDS = 300
 #: poll that saw one, so a storm that comes and goes doesn't flicker.
 STORM_HOLD_SECONDS = 60
 #: The graphs' colours: one series each, so the title names it (no legend).
-IN_COLOR, OUT_COLOR = "#2a78ff", "#8a5cf6"
+IN_COLOR, OUT_COLOR = "#2563eb", "#8b5cf6"
 
 #: Outline of the ports bound to the selected one: a Port-channel's
 #: members, or a member's Port-channel and its other members.
 RELATED_COLOR = "#ffb020"
 
-#: Entries per row of the legend under the panel.
-LEGEND_COLUMNS = 8
-#: Fields per row of the port detail grid.
-DETAIL_COLUMNS = 5
+#: Device icons per row of the legend under the panel.
+LEGEND_COLUMNS = 5
+#: How wide the port detail's card is, how far from its port, and from the
+#: edges of the page.
+DETAIL_WIDTH, DETAIL_GAP, DETAIL_MARGIN = 320, 10, 8
+#: The detail's fields that aren't words: addresses and port names.
+MONO_FIELDS = ("Remote port", "IP address", "MAC", "Port-channel", "Members")
 
 #: (mac) -> "ACC-PC-1 · 10.0.1.40" for a device the grid knows, else "".
 DeviceLookup = Callable[[str], str]
@@ -412,16 +425,16 @@ class TrafficChart(QWidget):
         self.color = color
         #: (seconds ago is worked out from now, bits/s) oldest first.
         self.points: list[tuple[float, float]] = []
-        self.colors = theme_colors(False)
+        self.colors = palette(False)
         #: Shown in place of the rates until there are some.
-        self.placeholder = "collecting…"
+        self.placeholder = "Collecting…"
         self._hover: QPointF | None = None
         self.setMouseTracking(True)
-        self.setMinimumHeight(190)
+        self.setMinimumHeight(172)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
     def sizeHint(self) -> QSize:
-        return QSize(400, 190)
+        return QSize(400, 172)
 
     def set_points(self, points: list[tuple[float, float]]) -> None:
         self.points = points
@@ -437,7 +450,7 @@ class TrafficChart(QWidget):
 
     def _plot(self, left: float = 64) -> QRectF:
         return QRectF(left, 40, max(10.0, self.width() - left - 12),
-                      max(10.0, self.height() - 40 - 26))
+                      max(10.0, self.height() - 40 - 24))
 
     def paintEvent(self, event) -> None:
         c = self.colors
@@ -448,8 +461,11 @@ class TrafficChart(QWidget):
         font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(font)
         painter.setPen(QColor(c["ink"]))
-        swatch = QRectF(0, 8, 10, 10)
-        painter.fillRect(swatch, QColor(self.color))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(self.color))
+        painter.drawRoundedRect(QRectF(0, 11.5, 10, 3), 1.5, 1.5)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QColor(c["ink"]))
         painter.drawText(QRectF(16, 0, 200, 26), Qt.AlignmentFlag.AlignVCenter, self.title)
         now = self.points[-1][1] if self.points else None
         peak = max((bps for _, bps in self.points), default=None)
@@ -463,12 +479,13 @@ class TrafficChart(QWidget):
                          Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, summary)
 
         top = nice_ceiling(peak or 0)
-        ticks = [axis_rate(top * step / 4) for step in range(5)]
+        ticks = [axis_rate(top * step / 4) for step in (0, 2, 4)]
         plot = self._plot(max(painter.fontMetrics().horizontalAdvance(t) for t in ticks) + 12)
-        # Recessive grid: four lines, labelled at the left.
-        for step in range(5):
-            y = plot.bottom() - plot.height() * step / 4
-            painter.setPen(QPen(QColor(c["border"]), 1))
+        # Recessive grid: the base, half and the top, labelled at the left.
+        for step in range(3):
+            y = plot.bottom() - plot.height() * step / 2
+            painter.setPen(QPen(QColor(c["field"]), 1) if not step else
+                           QPen(QColor(c["border"]), 1, Qt.PenStyle.DashLine))
             painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
             painter.setPen(QColor(c["muted"]))
             painter.drawText(QRectF(0, y - 8, plot.left() - 8, 16),
@@ -543,22 +560,28 @@ class StatusPollThread(QThread):
 class PanelView(QWidget):
     """The front panel: per stack member, the main ports in two rows (odd
     on top, like the hardware) and the module/uplink ports in a block to
-    the right. Each port shows its number and the kind of device on it.
-    Click a port to select it."""
+    the right. Each port shows its number and the kind of device on
+    it, in its state's colour. Click a port to select it."""
 
     selected = pyqtSignal(object)  # PortInfo
     #: The selected port clicked again.
     reclicked = pyqtSignal(object)  # PortInfo
+    #: A click beside the ports.
+    missed = pyqtSignal()
 
-    BOX_W, BOX_H, GAP, PAD = 46, 50, 7, 18
-    LABEL_W = 64
+    #: A port's box before it's fitted to the card, the narrowest that still
+    #: holds a number and the widest that still looks like a port.
+    MIN_W, MAX_W = 20, 56
+    BOX_W, BOX_H, GAP, PAD = 30, 38, 3, 12
+    #: A member's name beside its ports; the room between two groups of 12
+    #: ports; between two panels.
+    LABEL_W, GROUP, BETWEEN = 74, 12, 8
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setMouseTracking(True)
         self._rects: list[tuple[QRectF, PortInfo]] = []
         self._labels: list[tuple[QRectF, str]] = []
-        self._rules: list[tuple[QPointF, QPointF]] = []
         self._panels: list[QRectF] = []
         #: A grouped panel's title ("Switch 2"), and where a line between
         #: two of its cards goes.
@@ -567,7 +590,7 @@ class PanelView(QWidget):
         self._size = QSize(0, 0)
         self.kinds: dict[int, str] = {}
         self._info: SwitchInfo | None = None
-        self._available = 0
+        self._available = self._reserve = 0
         self.box_w, self.box_h, self.gap, self.pad = self.BOX_W, self.BOX_H, self.GAP, self.PAD
         self.current: PortInfo | None = None
         self.describe: Callable[[PortInfo], str] = lambda port: port.name
@@ -578,39 +601,52 @@ class PanelView(QWidget):
         self._info = info
         self._layout_to_fit()
 
-    def set_available_width(self, width: int) -> None:
-        """Shrink the ports to fit `width` (the card's), down to a minimum."""
-        if width != self._available:
-            self._available = width
+    def set_available_width(self, width: int, reserve: int = 0) -> None:
+        """Fill `width` (the card's) with boxes as wide as fit in it, from
+        MIN_W to MAX_W; `reserve` of it is left out of their sizing."""
+        if (width, reserve) != (self._available, self._reserve):
+            self._available, self._reserve = width, reserve
             if self._info is not None:
                 self._layout_to_fit()
 
     def _layout_to_fit(self) -> None:
-        self.box_w, self.box_h, self.gap, self.pad = self.BOX_W, self.BOX_H, self.GAP, self.PAD
-        if len(self._info.units) > 1:  # a stack / chassis: shorter boxes, less padding
-            self.box_h, self.pad = 42.0, 12.0
-        self._layout(self._info)
-        # Shrink until it fits: labels and the module block's gaps don't
-        # shrink with the boxes, so one pass can fall a little short.
         scale = 1.0
-        for _ in range(4):
-            if not self._available or self._size.width() <= self._available:
-                break
-            scale = max(0.5, scale * self._available / self._size.width() - 0.01)
-            self.box_w = max(24.0, self.BOX_W * scale)
-            self.gap = max(3.0, self.GAP * scale)
-            self.pad = max(10.0, self.PAD * scale)
-            self.box_h = min(self.box_h, max(40.0, self.BOX_H * max(scale, 0.8)))
-            self._layout(self._info)
+        if self._available:
+            room = self._available - self._reserve
+            low, high = self.MIN_W / self.BOX_W, self.MAX_W / self.BOX_W
+            narrow, wide = self._layout(low).width(), self._layout(high).width()
+            if wide <= max(room, narrow):  # no ports: nothing to scale
+                scale = high
+            else:  # the width grows in a straight line with the boxes
+                scale = low + (high - low) * max(0.0, room - narrow) / (wide - narrow)
+        size = self._layout(scale)
+        # The dark blocks span the card even where the ports don't.
+        width = max(size.width(), self._available)
+        for panel in self._panels:
+            panel.setWidth(width)
+        self._size = QSize(math.ceil(width - 0.01), int(size.height()) + 1)
+        if self.current is not None:
+            self.current = next((p for _, p in self._rects if p.if_index == self.current.if_index),
+                                None)
+        self.resize(self._size)  # a QScrollArea's non-resizable widget sizes itself
+        self.updateGeometry()
+        self.update()
 
-    def _layout(self, info: SwitchInfo) -> None:
-        self._rects, self._labels, self._rules, self._panels = [], [], [], []
+    def _layout(self, scale: float) -> QSizeF:
+        """Place everything with the boxes at `scale`; the room it takes."""
+        info = self._info
+        self.box_w, self.gap = self.BOX_W * scale, self.GAP * scale
+        self.box_h = self.BOX_H * max(1.0, scale)  # a number and an icon need it all
+        self._rects, self._labels, self._panels = [], [], []
         self._titles, self._dividers = [], []
         step = self.box_w + self.gap
         y = 0.0
         width = 0.0
         units = info.units
         stack = len(units) > 1
+        # Several blocks, one under another: each starts after a label, so
+        # that their columns line up.
+        labelled = stack or bool(info.lags)
         # Line cards of two switches (StackWise Virtual): one panel per
         # switch, titled, with a row per card, like the chassis itself.
         grouped = len(info.members) > 1 and any(card for _, card in units)
@@ -621,40 +657,40 @@ class PanelView(QWidget):
                 if top is not None:
                     y += self.pad
                     self._panels.append(QRectF(0, top, 0, y - top))
-                    y += 12
+                    y += self.BETWEEN
                 top = y
                 y += self.pad
                 if grouped:
                     self._titles.append((QRectF(self.pad, y, 400, 18), f"Switch {member}"))
                     y += 18 + self.gap
             else:
-                y += self.gap * 1.5
+                y += 5
                 self._dividers.append(y)
-                y += self.gap * 1.5
+                y += 5
             previous = member
             ports = [p for p in info.ports if (p.member, p.card) == (member, card)]
             main = [p for p in ports if not p.uplink_group]
             uplinks = [p for p in ports if p.uplink_group]
-            x0 = self.pad + (self.LABEL_W if stack else 0)
+            x0 = self.pad + (self.LABEL_W if labelled else 0)
             two_rows = len(main) > 12
             rows_height = (self.box_h + self.gap) * (2 if two_rows else 1) - self.gap
-            if stack:
-                label = f"Slot {card}" if card else f"{member_word(info.model)} {member}"
+            if labelled:
+                label = (f"Slot {card}" if card else
+                         f"{member_word(info.model)} {member}" if stack else "Ports")
                 self._labels.append((QRectF(self.pad, y, self.LABEL_W, rows_height), label))
-            # Odd ports on the top row, even below, a wider gap after every 12.
+            # Odd ports on the top row, even below, a wider gap after every 12;
+            # a single row has it too where there are blocks to line up with.
             x = x0
             for column in range((len(main) + 1) // 2 if two_rows else len(main)):
-                if column and column % 6 == 0 and two_rows:
-                    x += self.gap * 2
+                if column and column % 6 == 0 and (two_rows or labelled):
+                    x += self.GROUP
                 pair = main[column * 2:column * 2 + 2] if two_rows else [main[column]]
                 for row, port in enumerate(pair):
                     self._rects.append((QRectF(x, y + row * (self.box_h + self.gap),
                                                self.box_w, self.box_h), port))
                 x += step
             if uplinks:
-                x += self.gap * 2
-                self._rules.append((QPointF(x, y - 4), QPointF(x, y + rows_height + 4)))
-                x += self.gap * 3
+                x += self.GROUP
                 rows = 2 if two_rows and len(uplinks) > 1 else 1
                 for column in range((len(uplinks) + rows - 1) // rows):
                     for row, port in enumerate(uplinks[column * rows:column * rows + rows]):
@@ -666,34 +702,33 @@ class PanelView(QWidget):
         if top is not None:
             y += self.pad
             self._panels.append(QRectF(0, top, 0, y - top))
-            y += 12
+            y += self.BETWEEN
         if info.lags:
             # The Port-channels, in a block of their own under the ports.
             top = y
             y += self.pad
             x0 = self.pad + self.LABEL_W
-            per_row = max(6, int((width - x0 - self.pad + self.gap) // step)) if width else 12
-            rows = (len(info.lags) + per_row - 1) // per_row
+            # The same boxes as the ports, in the same columns: a wider gap
+            # after every 6.
+            room = max(width - self.pad, x0 + 6 * step)
+            spots = [x0]
+            while len(spots) < len(info.lags):
+                x = spots[-1] + step + (0 if len(spots) % 6 else self.GROUP)
+                if x + self.box_w > room + 0.5:
+                    break
+                spots.append(x)
+            rows = (len(info.lags) + len(spots) - 1) // len(spots)
             rows_height = (self.box_h + self.gap) * rows - self.gap
             self._labels.append((QRectF(self.pad, y, self.LABEL_W, rows_height), "Port-\nchannel"))
             for n, lag in enumerate(info.lags):
-                row, column = divmod(n, per_row)
-                self._rects.append((QRectF(x0 + column * step, y + row * (self.box_h + self.gap),
+                row, column = divmod(n, len(spots))
+                self._rects.append((QRectF(spots[column], y + row * (self.box_h + self.gap),
                                            self.box_w, self.box_h), lag))
-            used = min(len(info.lags), per_row)
-            width = max(width, x0 + used * step - self.gap + self.pad)
+            width = max(width, spots[-1] + self.box_w + self.pad)
             y += rows_height + self.pad
             self._panels.append(QRectF(0, top, 0, y - top))
-            y += 12
-        for panel in self._panels:
-            panel.setWidth(width)
-        self._size = QSize(int(width) + 1, int(max(0.0, y - 12)) + 1)
-        if self.current is not None:
-            self.current = next((p for _, p in self._rects if p.if_index == self.current.if_index),
-                                None)
-        self.resize(self._size)  # a QScrollArea's non-resizable widget sizes itself
-        self.updateGeometry()
-        self.update()
+            y += self.BETWEEN
+        return QSizeF(width, max(0.0, y - self.BETWEEN))
 
     def sizeHint(self) -> QSize:
         return self._size
@@ -716,6 +751,17 @@ class PanelView(QWidget):
     def port_at(self, pos: QPointF) -> PortInfo | None:
         return next((port for rect, port in self._rects if rect.contains(pos)), None)
 
+    def rect_of(self, port: PortInfo) -> QRectF | None:
+        """Where `port`'s box is."""
+        return next((rect for rect, p in self._rects if p.if_index == port.if_index), None)
+
+    def in_one_row(self, port: PortInfo) -> bool:
+        """Whether `port`'s block (a member, a line card, the
+        Port-channels) is a single row."""
+        def block(p):
+            return p.is_lag, p.member, p.card
+        return len({rect.top() for rect, p in self._rects if block(p) == block(port)}) == 1
+
     def select(self, port: PortInfo | None) -> None:
         self.current = port
         self.update()
@@ -723,8 +769,12 @@ class PanelView(QWidget):
             self.selected.emit(port)
 
     def mousePressEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
         port = self.port_at(event.position())
-        if port is not None and event.button() == Qt.MouseButton.LeftButton:
+        if port is None:
+            self.missed.emit()
+        else:
             if self.current is not None and port.if_index == self.current.if_index:
                 self.reclicked.emit(port)
             else:
@@ -744,19 +794,16 @@ class PanelView(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(PANEL_COLOR))
         for panel in self._panels:
-            painter.drawRoundedRect(panel, 12, 12)
-        painter.setPen(QPen(QColor("#3a4763"), 1.5))
-        for start, end in self._rules:
-            painter.drawLine(start, end)
+            painter.drawRoundedRect(panel, 10, 10)
         label_font = QFont(self.font())
-        label_font.setPixelSize(12)
+        label_font.setPixelSize(11)
         label_font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(label_font)
-        painter.setPen(QColor("#c9d2e3"))
+        painter.setPen(QColor("#e2e8f0"))
         for rect, text in self._labels:
             painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
         title_font = QFont(label_font)
-        title_font.setPixelSize(13)
+        title_font.setPixelSize(12)
         title_font.setWeight(QFont.Weight.Bold)
         painter.setFont(title_font)
         painter.setPen(QColor("#ffffff"))
@@ -766,40 +813,53 @@ class PanelView(QWidget):
         width = self._panels[0].width() if self._panels else 0
         for y in self._dividers:
             painter.drawLine(QPointF(self.pad, y), QPointF(width - self.pad, y))
+        # Numbers and icons grow with the boxes, less than they do.
+        grown = max(0.0, (self.box_w - self.BOX_W) / (self.MAX_W - self.BOX_W))
+        icon, tall = round(16 + 10 * grown), self.box_h / self.BOX_H
         number_font = QFont(fonts.mono(QFont(self.font())))  # the cache's own copy stays as is
-        number_font.setPixelSize(14 if self.box_w >= 40 else 12 if self.box_w >= 32 else 11)
+        number_font.setPixelSize(round(11 + 5 * grown) if self.box_w >= 26 else 10)
         number_font.setBold(True)
-        lag_font = QFont(number_font)
-        lag_font.setPixelSize(max(9, number_font.pixelSize() - 3))
-        painter.setFont(number_font)
+        small_font = QFont(number_font)
         related = self.related()
+        # The Port-channels' names all in one size, the longest's; their bare
+        # numbers where "Po1000" wouldn't fit (the row says what they are).
+        digits = max((len(str(port.number)) for _, port in self._rects if port.is_lag), default=0)
+        prefix = "Po" if 8 * 0.6 * (digits + 2) <= self.box_w - 2 else ""
         for rect, port in self._rects:
             state = port.state
-            painter.setPen(QPen(QColor("#2a3550"), 1) if state == DISABLED else Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(STATE_COLORS[state]))
-            painter.drawRoundedRect(rect, 6, 6)
-            if self.current is not None and port.if_index == self.current.if_index:
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(QColor("#ffffff"), 2.5))
-                painter.drawRoundedRect(rect.adjusted(1.5, 1.5, -1.5, -1.5), 6, 6)
-            elif port.if_index in related:
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(QColor(RELATED_COLOR), 2.5, Qt.PenStyle.DashLine))
-                painter.drawRoundedRect(rect.adjusted(1.5, 1.5, -1.5, -1.5), 6, 6)
-            label = f"Po{port.number}" if port.is_lag else str(port.number)
-            painter.setFont(lag_font if len(label) > 3 else number_font)
+            ink = QColor("#cbd5e1" if state in (NOT_CONNECTED, DISABLED) else "#ffffff")
+            fill = QColor(STATE_COLORS[state])
+            selected = self.current is not None and port.if_index == self.current.if_index
+            if selected:
+                # Its colours swapped, not a ring: the box stays the size of
+                # the others, and "Po20" leaves a ring no room inside it.
+                ink, fill = fill.darker(140), QColor("#ffffff")
+            painter.setPen(QPen(QColor("#64748b"), 1) if state == DISABLED and not selected
+                           else Qt.PenStyle.NoPen)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(rect, 4, 4)
+            label = f"{prefix}{port.number}" if port.is_lag else str(port.number)
+            # "Po20" or "1042" a little smaller where the box is too narrow.
+            length = len(prefix) + digits if port.is_lag else len(label)
+            small_font.setPixelSize(max(8, min(number_font.pixelSize(),
+                                               int((self.box_w - 5) / (0.6 * length)))))
+            painter.setFont(small_font)
+            # Still too long: cut with an ellipsis, not to another number.
+            label = QFontMetricsF(small_font).elidedText(label, Qt.TextElideMode.ElideLeft, self.box_w)
+            painter.setPen(ink)
             kind = self.kinds.get(port.if_index, "")
-            painter.setPen(QColor("#ffffff") if state != NOT_CONNECTED else QColor("#e6e9ee"))
-            if kind:
-                painter.drawText(QRectF(rect.left(), rect.top() + 4, rect.width(), 18),
-                                 Qt.AlignmentFlag.AlignCenter, label)
-                side = 18 if self.box_w >= 36 else 14
-                icon = glyphs.pixmap(KINDS[kind][0], "#ffffff", side)
-                painter.drawPixmap(QPointF(rect.center().x() - side / 2,
-                                           rect.bottom() - side - 5), icon)
-            else:
-                painter.drawText(QRectF(rect.left(), rect.top() + 4, rect.width(), 18),
-                                 Qt.AlignmentFlag.AlignCenter, label)
+            if not kind:
+                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
+                continue
+            painter.drawText(QRectF(rect.left(), rect.top() + 3 * tall, rect.width(), 15 * tall),
+                             Qt.AlignmentFlag.AlignCenter, label)
+            painter.drawPixmap(QPointF(rect.center().x() - icon / 2, rect.bottom() - icon - 3 * tall),
+                               glyphs.pixmap(KINDS[kind][0], ink.name() if selected else "#ffffff", icon))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for rect, port in self._rects:  # the outlines
+            if port.if_index in related:
+                painter.setPen(QPen(QColor(RELATED_COLOR), 2, Qt.PenStyle.DashLine))
+                painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 4, 4)
 
 
 class StatCard(QFrame):
@@ -809,18 +869,25 @@ class StatCard(QFrame):
         super().__init__()
         self.setObjectName("card")
         swatch = QLabel()
-        swatch.setFixedSize(18, 18)
-        swatch.setStyleSheet(f"background: {STATE_COLORS[state]}; border-radius: 4px;"
-                             + (" border: 1px solid #3a4763;" if state == DISABLED else ""))
-        self.count = QLabel("0")
+        swatch.setPixmap(square(STATE_COLORS[state], 11, hollow=state == DISABLED))
+        self.count = QLabel()
         self.count.setObjectName("statCount")
+        self.set_count(0)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(16, 10, 16, 10)
-        layout.setSpacing(12)
+        layout.setContentsMargins(10, 10, 10, 10)  # six in a row, in a 1000 px window
+        layout.setSpacing(8)
         layout.addWidget(swatch)
         layout.addWidget(QLabel(STATE_LABELS[state]))
         layout.addStretch(1)
         layout.addWidget(self.count)
+
+    def set_count(self, count: int) -> None:
+        """None of them: the number is faint."""
+        self.count.setText(str(count))
+        if self.count.property("none") != (not count):
+            self.count.setProperty("none", not count)
+            self.count.style().unpolish(self.count)
+            self.count.style().polish(self.count)
 
 
 def parse_hosts(text: str) -> list[str]:
@@ -865,6 +932,12 @@ class SwitchSection(QWidget):
         self.title = QLabel(ip)
         self.title.setObjectName("panelTitle")
         self.title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.model = QLabel()
+        self.model.setObjectName("modelTag")
+        self.stack = QLabel()
+        self.stack.setObjectName("stackTag")
+        self.model.hide()
+        self.stack.hide()
         self.subtitle = QLabel(f"{ip} · reading over SNMP…")
         self.subtitle.setObjectName("muted")
         fonts.use_mono(self.subtitle)
@@ -876,8 +949,6 @@ class SwitchSection(QWidget):
         self.full_config = QToolButton()
         self.full_config.setObjectName("ghostButton")
         self.full_config.setText("Show full config")
-        self.full_config.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.full_config.setIconSize(QSize(14, 14))
         self.full_config.setToolTip("Every port's configuration, as far as SNMP tells")
         self.full_config.setCursor(Qt.CursorShape.PointingHandCursor)
         self.full_config.setEnabled(False)  # until the switch is read
@@ -885,8 +956,6 @@ class SwitchSection(QWidget):
         self.edit = QToolButton()
         self.edit.setObjectName("ghostButton")
         self.edit.setText("Edit SNMP")
-        self.edit.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.edit.setIconSize(QSize(14, 14))
         self.edit.setToolTip("Change this switch's IP address or SNMP community, and read it again")
         self.edit.setCursor(Qt.CursorShape.PointingHandCursor)
         self.edit.clicked.connect(lambda: self.edit_requested.emit(self.ip))
@@ -897,39 +966,66 @@ class SwitchSection(QWidget):
         self.scroll.setWidgetResizable(False)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)  # the page's does
         self.scroll.viewport().setAutoFillBackground(False)
         self.scroll.setFixedHeight(0)
         self.panel.setAutoFillBackground(False)
+        names = QHBoxLayout()
+        names.setSpacing(10)
+        names.addWidget(self.title)
+        names.addWidget(self.model)
+        names.addWidget(self.stack)
+        names.addStretch(1)
         titles = QVBoxLayout()
-        titles.setSpacing(2)
-        titles.addWidget(self.title)
+        titles.setSpacing(4)
+        titles.addLayout(names)
         titles.addWidget(self.subtitle)
         head = QHBoxLayout()
+        head.setContentsMargins(20, 16, 20, 14)
+        head.setSpacing(8)
         head.addLayout(titles, 1)
-        head.addWidget(self.edit, 0, Qt.AlignmentFlag.AlignVCenter)
-        head.addSpacing(6)
-        head.addWidget(self.full_config, 0, Qt.AlignmentFlag.AlignVCenter)
-        head.addSpacing(6)
-        head.addWidget(self.remove, 0, Qt.AlignmentFlag.AlignVCenter)
+        for button in (self.edit, self.full_config, self.remove):
+            head.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
+        line = QFrame()
+        line.setObjectName("divider")
+        line.setFixedHeight(1)
+        body = QHBoxLayout()
+        body.setContentsMargins(20, 20, 20, 20)
+        body.addWidget(self.scroll)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(0)
         layout.addLayout(head)
-        layout.addWidget(self.scroll)
+        layout.addWidget(line)
+        layout.addLayout(body)
+
+    def show_model(self, info: SwitchInfo) -> None:
+        self.title.setText(info.name or info.model or info.ip)
+        self.model.setText(info.model)
+        self.model.setVisible(bool(info.name and info.model))
+        members = len(info.members)
+        # A chassis, not a stack; two of them paired (their ports name the
+        # line card too) are a stack again.
+        slots = member_word(info.model) == "Slot" and not any(card for _, card in info.units)
+        self.stack.setText(f"{members} slots" if slots else f"Stack · {members} members")
+        self.stack.setVisible(members > 1)
+        self.subtitle.setText(" · ".join([info.ip] + ([f"Serial {info.serial}"] if info.serial else [])))
 
     @property
     def name(self) -> str:
         """The switch's name, else its address."""
         return (self.info.name if self.info else "") or self.ip
 
-    def fit_scroll(self) -> None:
-        """The panel's full height, plus room for the side scroll bar when
-        it's wider than its card; the page scrolls for a tall stack."""
+    def fit(self, reserve: int) -> None:
+        """The ports as wide as the card, and the panel's full height, plus
+        room for the side scroll bar when they can't get that narrow. By the
+        scroll area's own width: its viewport's is still the old one while
+        it's being resized."""
+        width = self.scroll.width()
+        self.panel.set_available_width(width, reserve)
         size = self.panel.sizeHint()
         bar = self.scroll.horizontalScrollBar().sizeHint().height()
-        wide = size.width() > self.scroll.viewport().width() + 2
-        self.scroll.setFixedHeight(min(size.height() + (bar if wide else 0) + 2, 1200))
+        self.scroll.setFixedHeight(size.height() + (bar if size.width() > width else 0) + 2)
 
 
 class ConfigDialog(QDialog):
@@ -1027,26 +1123,27 @@ class SwitchPanelWindow(QWidget):
         # -- header ----------------------------------------------------------
         self.logo = QLabel()
         brand = QLabel("Switch Panel")
-        brand.setObjectName("switchBrand")
-        divider = QFrame()
-        divider.setObjectName("vrule")
-        divider.setFixedSize(1, 34)
-        tagline = QLabel("Network device overview")
+        brand.setObjectName("brand")
+        tagline = QLabel("Ports, neighbors and traffic for each switch, over SNMP")
         tagline.setObjectName("muted")
         titles = QVBoxLayout()
         titles.setSpacing(0)
         titles.addWidget(brand)
         titles.addWidget(tagline)
+        #: A read under way, or what went wrong: shown only then.
+        self.notice = Pill("")
+        self.notice.hide()
         header = QHBoxLayout()
-        header.setSpacing(14)
+        header.setSpacing(12)
         header.addWidget(self.logo)
-        header.addWidget(divider)
         header.addLayout(titles)
         header.addStretch(1)
+        header.addWidget(self.notice, 0, Qt.AlignmentFlag.AlignVCenter)
 
         # -- switches + community + Run scan -----------------------------------
-        self.host = QLineEdit(ip)
-        self.host.setObjectName("field")
+        self.hosts = ChipField(ip)
+        self.hosts.removed.connect(self.remove_switch)
+        self.host = self.hosts.edit
         self.host.setPlaceholderText("Add a switch IP and press Enter")
         self.host.setToolTip("Each switch typed is added under the ones already shown\n"
                              "(several at once: separated by commas or spaces);\n"
@@ -1068,26 +1165,25 @@ class SwitchPanelWindow(QWidget):
         self.button.setText("Run scan")
         self.button.setObjectName("runButton")
         self.button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.button.setIconSize(QSize(14, 14))
-        self.button.setMinimumWidth(130)
+        self.button.setIconSize(QSize(19, 14))
+        self.button.setMinimumWidth(112)
+        self.button.setFixedHeight(38)
         self.button.clicked.connect(self.start)
         form = QFrame()
         form.setObjectName("card")
         form_layout = QHBoxLayout(form)
-        form_layout.setContentsMargins(18, 12, 12, 12)
-        form_layout.setSpacing(12)
-        form_layout.addWidget(QLabel("Switches:"))
-        form_layout.addWidget(self.host, 3)
-        form_layout.addSpacing(20)
-        form_layout.addWidget(QLabel("SNMP community:"))
-        form_layout.addWidget(self.community, 2)
-        form_layout.addSpacing(8)
-        form_layout.addWidget(self.button)
+        form_layout.setContentsMargins(16, 14, 16, 16)
+        form_layout.setSpacing(16)
+        self.hosts.setFixedHeight(38)
+        self.community.setFixedHeight(38)
+        form_layout.addLayout(field("Switches", self.hosts), 5)
+        form_layout.addLayout(field("SNMP community", self.community), 3)
+        form_layout.addWidget(self.button, 0, Qt.AlignmentFlag.AlignBottom)
 
         # -- counts (all switches together) ------------------------------------
         self.stats = {state: StatCard(state) for state in STATE_LABELS}
         stats = QHBoxLayout()
-        stats.setSpacing(12)
+        stats.setSpacing(10)
         for card in self.stats.values():
             stats.addWidget(card, 1)
 
@@ -1099,60 +1195,104 @@ class SwitchPanelWindow(QWidget):
         fonts.use_mono(self.empty_subtitle)
         self._sections_box = QVBoxLayout()
         self._sections_box.setContentsMargins(0, 0, 0, 0)
-        self._sections_box.setSpacing(22)
+        self._sections_box.setSpacing(0)
         self.legend = QWidget()
-        # The port states on one row, the device kinds shown below them,
-        # LEGEND_COLUMNS to a row.
-        self._legend = QGridLayout(self.legend)
-        self._legend.setContentsMargins(0, 2, 0, 0)
-        self._legend.setHorizontalSpacing(22)
-        self._legend.setVerticalSpacing(6)
-        self._legend.setColumnStretch(LEGEND_COLUMNS, 1)
-        panel_card = QFrame()
-        panel_card.setObjectName("card")
-        panel_layout = QVBoxLayout(panel_card)
-        panel_layout.setContentsMargins(18, 14, 18, 14)
-        panel_layout.setSpacing(6)
-        panel_layout.addWidget(self.empty_title)
-        panel_layout.addWidget(self.empty_subtitle)
+        legends = QVBoxLayout(self.legend)
+        legends.setContentsMargins(20, 0, 20, 20)
+        legends.setSpacing(8)
+        legend = QHBoxLayout()
+        legends.addLayout(legend)
+        #: The devices' icons, those on the panels now.
+        self._kind_legend = QGridLayout()
+        self._kind_legend.setHorizontalSpacing(16)
+        self._kind_legend.setVerticalSpacing(6)
+        self._kind_legend.setColumnStretch(LEGEND_COLUMNS, 1)
+        self._legend_shown: tuple | None = None
+        legends.addLayout(self._kind_legend)
+        legend.setSpacing(6)
+        for state, label in STATE_LABELS.items():
+            mark, text = QLabel(), QLabel(label)
+            mark.setPixmap(square(STATE_COLORS[state], 9, hollow=state == DISABLED))
+            text.setObjectName("legendText")
+            legend.addWidget(mark)
+            legend.addWidget(text)
+            legend.addSpacing(10)
+        legend.addStretch(1)
+        self.panel_card = QFrame()
+        self.panel_card.setObjectName("card")
+        self._empty = QWidget()
+        empty_layout = QVBoxLayout(self._empty)
+        empty_layout.setContentsMargins(20, 18, 20, 18)
+        empty_layout.setSpacing(6)
+        empty_layout.addWidget(self.empty_title)
+        empty_layout.addWidget(self.empty_subtitle)
+        panel_layout = QVBoxLayout(self.panel_card)
+        panel_layout.setContentsMargins(1, 1, 1, 1)
+        panel_layout.setSpacing(0)
+        panel_layout.addWidget(self._empty)
         panel_layout.addLayout(self._sections_box)
-        panel_layout.addSpacing(6)
+        # Under all the panels, whichever has the port picked: going from one
+        # to another would move the page under the mouse.
         panel_layout.addWidget(self.legend)
+        self.legend.hide()  # until there's a panel
 
         # -- port detail card --------------------------------------------------
-        self.port_title = QLabel("Port detail")
-        self.port_title.setObjectName("panelTitle")
+        self.port_title = QLabel()
+        self.port_title.setObjectName("portTitle")
+        self.port_title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.port_pill = QLabel()
         self.port_pill.setObjectName("pill")
-        self.port_pill.setVisible(False)
         self.config_button = QToolButton()
         self.config_button.setObjectName("ghostButton")
         self.config_button.setText("Show config")
         self.config_button.setCheckable(True)
-        self.config_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.config_button.setIconSize(QSize(14, 14))
         self.config_button.setToolTip("The port's configuration, as far as SNMP tells")
-        self.config_button.setVisible(False)
         self.config_button.toggled.connect(self._toggle_config)
-        # A full-width strip between the panel and the MAC table: the title
-        # and state on top, then the fields in a grid, label over value.
-        head = QHBoxLayout()
-        head.setSpacing(12)
+        self.detail_close = QToolButton()
+        self.detail_close.setObjectName("removeButton")
+        self.detail_close.setToolTip("Close (Esc)")
+        self.detail_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.detail_close.clicked.connect(self.close_detail)
+        # The state and close button on top, the port's name with the whole
+        # width under them, a field to a row, then the traffic.
+        section_label = QLabel("PORT DETAIL")
+        section_label.setObjectName("section")
+        state_row = QHBoxLayout()
+        state_row.setSpacing(6)
+        state_row.addWidget(section_label)
+        state_row.addStretch(1)
+        for widget in (self.port_pill, self.detail_close):
+            state_row.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
+        head = QVBoxLayout()
+        head.setSpacing(3)
+        head.addLayout(state_row)
         head.addWidget(self.port_title)
-        head.addWidget(self.port_pill, 0, Qt.AlignmentFlag.AlignVCenter)
-        head.addStretch(1)
-        head.addWidget(self.config_button, 0, Qt.AlignmentFlag.AlignVCenter)
         self.details = QGridLayout()
-        self.details.setHorizontalSpacing(28)
-        self.details.setVerticalSpacing(12)
-        for column in range(DETAIL_COLUMNS):
-            self.details.setColumnStretch(column, 1)
+        self.details.setContentsMargins(0, 0, 0, 0)
+        self.details.setVerticalSpacing(8)
+        #: The port's traffic at the last poll: "In", "Out", "Util." -> its label.
+        self.traffic: dict[str, QLabel] = {}
+        self.traffic_box = QWidget()
+        tiles = QHBoxLayout(self.traffic_box)
+        tiles.setContentsMargins(0, 0, 0, 0)
+        tiles.setSpacing(8)
+        for name in ("In", "Out", "Util."):
+            tile = QFrame()
+            tile.setObjectName("tile")
+            tile_layout = QVBoxLayout(tile)
+            tile_layout.setContentsMargins(10, 7, 6, 7)
+            tile_layout.setSpacing(1)
+            caption = QLabel(name)
+            caption.setObjectName("tileName")
+            value = self.traffic[name] = QLabel("—")
+            value.setObjectName("tileValue")
+            tile_layout.addWidget(caption)
+            tile_layout.addWidget(value)
+            tiles.addWidget(tile, 1)
         # The port's config, under the fields, shown by Show config.
-        self.config_text = QLabel()
+        self.config_text = WrapText()
         self.config_text.setObjectName("configText")
         fonts.use_mono(self.config_text)
-        self.config_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.config_text.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         config_note = QLabel("Rebuilt from what SNMP tells (IF-MIB, VLAN and trunk tables), "
                              "not the switch's running-config.")
         config_note.setObjectName("muted")
@@ -1167,9 +1307,9 @@ class SwitchPanelWindow(QWidget):
 
         # -- live traffic graph card: the selected port, In and Out apart ---------
         self.graph_title = QLabel("Live traffic")
-        self.graph_title.setObjectName("panelTitle")
-        graph_note = QLabel(f"Every {GRAPH_SECONDS} s · up to {GRAPH_POINTS * GRAPH_SECONDS // 60} min"
-                            " · each scale fits its own peak")
+        self.graph_title.setObjectName("cardTitle")
+        graph_note = QLabel(f"Every {GRAPH_SECONDS} s · last {GRAPH_POINTS * GRAPH_SECONDS // 60} min"
+                            " · each chart scales to its own peak")
         graph_note.setObjectName("muted")
         graph_head = QHBoxLayout()
         graph_head.addWidget(self.graph_title)
@@ -1184,51 +1324,29 @@ class SwitchPanelWindow(QWidget):
         self.graph_card = QFrame()
         self.graph_card.setObjectName("card")
         graph_layout = QVBoxLayout(self.graph_card)
-        graph_layout.setContentsMargins(18, 14, 18, 14)
+        graph_layout.setContentsMargins(20, 14, 20, 12)
         graph_layout.setSpacing(8)
         graph_layout.addLayout(graph_head)
         graph_layout.addLayout(charts)
         self.graph_card.setVisible(False)
 
-        detail_card = QFrame()
-        detail_card.setObjectName("card")
-        detail_layout = QVBoxLayout(detail_card)
-        detail_layout.setContentsMargins(18, 14, 18, 16)
-        detail_layout.setSpacing(10)
-        detail_layout.addLayout(head)
-        detail_layout.addLayout(self.details)
-        detail_layout.addWidget(self.config_box)
-
         # -- MAC address table card (every switch's) -----------------------------
-        mac_title = QLabel("MAC Address Table")
-        mac_title.setObjectName("panelTitle")
         self.mac_search = QLineEdit()
-        self.mac_search.setObjectName("field")
+        self.mac_search.setObjectName("search")
         self.mac_search.setPlaceholderText("Search MAC, switch, port, VLAN, device or vendor")
         self.mac_search.setClearButtonEnabled(True)
-        self.mac_search.setMinimumWidth(320)
         self._search_icon = QAction(self.mac_search)
         self.mac_search.addAction(self._search_icon, QLineEdit.ActionPosition.LeadingPosition)
         self.mac_search.textChanged.connect(self._filter_macs)
-        self.mac_count = QLabel("0")
-        self.mac_count.setObjectName("countBadge")
-        self.mac_count.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        mac_top = QHBoxLayout()
-        mac_top.addWidget(mac_title)
-        mac_top.addStretch(1)
         # The clicked port's MACs only, until this chip is clicked.
-        self.port_chip = QToolButton()
+        self.port_chip = PortChip()
         self.port_chip.setObjectName("portChip")
         self.port_chip.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.port_chip.setLayoutDirection(Qt.LayoutDirection.RightToLeft)  # the × after the text
         self.port_chip.setIconSize(QSize(12, 12))
-        self.port_chip.setToolTip("Showing this port's MACs only: click to show every port's")
         self.port_chip.setCursor(Qt.CursorShape.PointingHandCursor)
         self.port_chip.clicked.connect(self.show_all_macs)
         self.port_chip.setVisible(False)
-        mac_top.addWidget(self.port_chip)
-        mac_top.addWidget(self.mac_search)
-        mac_top.addWidget(self.mac_count)
         self.mac_model = QStandardItemModel(0, len(MAC_COLUMNS), self)
         self.mac_model.setHorizontalHeaderLabels(MAC_COLUMNS)
         self.mac_proxy = MacFilter(self)
@@ -1243,35 +1361,27 @@ class SwitchPanelWindow(QWidget):
         self.mac_view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.mac_view.setShowGrid(False)
         self.mac_view.verticalHeader().setVisible(False)
-        self.mac_view.verticalHeader().setDefaultSectionSize(28)
+        self.mac_view.verticalHeader().setDefaultSectionSize(36)
         header_view = self.mac_view.horizontalHeader()
         header_view.setStretchLastSection(True)
         header_view.setHighlightSections(False)
         header_view.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        for column, width in enumerate((150, 100, 56, 160, 150, 190)):
+        for column, width in enumerate((170, 130, 80, 200, 200, 190)):
             header_view.resizeSection(column, width)
         header_view.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.mac_view.setColumnHidden(SWITCH_COLUMN, True)  # until there are two
         self.mac_view.clicked.connect(self._mac_clicked)
         self.status = QLabel("")
         self.status.setObjectName("muted")
-        self.status.setWordWrap(True)
-        mac_card = QFrame()
-        mac_card.setObjectName("card")
-        mac_layout = QVBoxLayout(mac_card)
-        mac_layout.setContentsMargins(18, 14, 18, 12)
-        mac_layout.setSpacing(10)
-        mac_layout.addLayout(mac_top)
-        mac_layout.addWidget(self.mac_view, 1)
-        mac_layout.addWidget(self.status)
 
-        neighbor_card = self._build_neighbor_card()
-        bandwidth_card = self._build_port_table(
-            "bandwidth", "Speed / Bandwidth", "Search port or description", BANDWIDTH_COLUMNS,
+        self._build_neighbors()
+        self._build_port_table(
+            "bandwidth", "Search port or description", BANDWIDTH_COLUMNS,
             (150, 120, 260, 100, 130, 130, 110), sort_column=6)
-        broadcast_card = self._build_port_table(
-            "broadcast", "Broadcast Storm", "Search port or description", BROADCAST_COLUMNS,
+        self._build_port_table(
+            "broadcast", "Search port or description", BROADCAST_COLUMNS,
             (150, 120, 300, 160, 120), sort_column=3)
+        self._tables_card = self._build_tabs()
 
         # Everything scrolls as one page when the window is too short (a
         # stack's panel is tall), rather than squeezing the cards together.
@@ -1286,27 +1396,42 @@ class SwitchPanelWindow(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(page)
-        mac_card.setMinimumHeight(320)
         layout = QVBoxLayout(content)
         # Never shorter than its cards: the page scrolls instead.
         layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
-        layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(20, 16, 20, 20)
+        layout.setSpacing(14)
         layout.addLayout(header)
         layout.addWidget(form)
         layout.addLayout(stats)
-        # Each card gets the whole width: the panels (48 ports and the module
-        # ports fit), the clicked port's detail, then the MAC table.
-        layout.addWidget(panel_card)
+        layout.addWidget(self.panel_card)
         layout.addWidget(self.graph_card)
-        layout.addWidget(detail_card)
-        layout.addWidget(mac_card, 1)
-        layout.addWidget(neighbor_card)
-        layout.addWidget(bandwidth_card)
-        layout.addWidget(broadcast_card)
+        layout.addWidget(self._tables_card, 1)
+
+        # -- port detail: a card over the page, next to the port picked ------------
+        self.detail_box = FloatingCard(content)
+        self.detail_box.setObjectName("detailBox")
+        detail_layout = QVBoxLayout(self.detail_box)
+        detail_layout.setContentsMargins(16, 12, 16, 16)
+        detail_layout.setSpacing(12)
+        detail_layout.addLayout(head)
+        detail_layout.addLayout(self.details)
+        detail_layout.addWidget(self.traffic_box)
+        detail_layout.addWidget(self.config_button)
+        detail_layout.addWidget(self.config_box)
+        self.detail_box.reshaped.connect(self._place_detail)
+        #: How far under the top of its port the card's top is.
+        self._detail_drop = 0
+        #: "under" or "over" its port for one in a single row; None: beside it.
+        self._detail_side: str | None = None
+        # The page laid out anew (the window resized, a switch added): the
+        # card goes along with its port, once everything is in place.
+        self._settled = QTimer(self)
+        self._settled.setSingleShot(True)
+        self._settled.setInterval(0)
+        self._settled.timeout.connect(self._place_detail)
+        content.installEventFilter(self)
         self.apply_theme()
-        self._clear_details("Click a port to see its details.")
-        self._fill_legend(set())
 
     # --- the switch the port detail is about ---
 
@@ -1359,70 +1484,115 @@ class SwitchPanelWindow(QWidget):
     def apply_theme(self) -> None:
         """Colours for the light or dark theme; called again by the main
         window when the theme is switched while it is open."""
-        c = self._colors = theme_colors(self._dark())
-        self.logo.setPixmap(glyphs.pixmap("switch", BLUE, 34))
-        self.button.setIcon(glyphs.icon("run", "#ffffff", 13))
-        self._search_icon.setIcon(glyphs.icon("search", c["muted"], 14))
-        self._neighbor_search_icon.setIcon(glyphs.icon("search", c["muted"], 14))
-        for table in self._port_tables.values():
-            table["icon"].setIcon(glyphs.icon("search", c["muted"], 14))
+        dark = self._dark()
+        c = self._colors = palette(dark)
+        self.logo.setPixmap(logo_tile("swap", c, self.devicePixelRatioF()))
+        self.button.setIcon(glyphs.icon("play", "#ffffff", 10, 8))
+        for icon in (self._search_icon, self._neighbor_search_icon,
+                     *(table["icon"] for table in self._port_tables.values())):
+            icon.setIcon(glyphs.icon("search", c["muted"], 16))
         self.port_chip.setIcon(glyphs.icon("close", "#ffffff", 12))
-        self.config_button.setIcon(glyphs.icon("terminal", c["ink"], 14))
         for section in self.sections.values():
             section.remove.setIcon(glyphs.icon("close", c["muted"], 14))
-            section.full_config.setIcon(glyphs.icon("terminal", c["ink"], 14))
-            section.edit.setIcon(glyphs.icon("settings", c["ink"], 14))
+        self.detail_close.setIcon(glyphs.icon("close", c["muted"], 14))
+        self.detail_box.set_dark(dark)
+        self.notice.dark = dark
+        self.hosts.set_colors(c)
+        self._protocol_tag.colors = c
+        for tab in self.tabs:
+            tab.accent = c["accent"]
         self._toggle_reveal(reveal=self.community.echoMode() == QLineEdit.EchoMode.Normal)
+        good = "#34d399" if dark else "#15803d"
         self.setStyleSheet(f"""
             QWidget#switchWindow {{ background: {c['bg']}; }}
             QWidget {{ font-size: 13px; color: {c['ink']}; }}
+            QLabel {{ background: transparent; border: none; }}
             QLabel#muted {{ color: {c['muted']}; }}
+            QLabel#brand {{ font-size: 18px; font-weight: 700; }}
+            QLabel#fieldLabel, QLabel#legendText {{ font-size: 12px; font-weight: 500; }}
+            QLabel#panelTitle {{ font-size: 17px; font-weight: 600; }}
+            QLabel#cardTitle {{ font-size: 14px; font-weight: 600; }}
+            QLabel#section {{ font-size: 11px; font-weight: 600; color: {c['muted']}; }}
+            QLabel#portTitle {{ font-family: 'JetBrains Mono', Menlo, monospace; font-size: 15px;
+                font-weight: 500; }}
+            QTextEdit {{ background: transparent; border: none; padding: 0; }}
+            QTextEdit#monoValue {{ font-family: 'JetBrains Mono', Menlo, monospace; font-size: 12px; }}
+            QLabel#modelTag, QLabel#stackTag {{ background: {c['hover']}; border-radius: 6px;
+                padding: 3px 8px; font-size: 12px; font-weight: 500; }}
+            QLabel#stackTag {{ background: rgba(18, 183, 106, 26); color: {good}; }}
+            QLabel#statCount {{ font-size: 18px; font-weight: 700; }}
+            QLabel#statCount[none="true"] {{ color: {c['line']}; }}
+            QLabel#countBadge {{ background: {c['hover']}; border-radius: 8px; padding: 2px 7px;
+                font-size: 11px; font-weight: 600; }}
+            QLabel#tabName {{ font-weight: 500; color: {c['muted']}; }}
+            QLabel#tabName[on="true"] {{ font-weight: 600; color: {c['ink']}; }}
+            QLabel#tileName {{ font-size: 11px; color: {c['muted']}; }}
+            QLabel#tileValue {{ font-size: 13px; font-weight: 600; }}
+            QTextEdit#configText {{ background: {c['canvas']}; border: 1px solid {c['border']};
+                border-radius: 8px; padding: 8px 10px; font-size: 11px; }}
             QFrame#card {{ background: {c['surface']}; border: 1px solid {c['border']};
                 border-radius: 12px; }}
-            QFrame#card QLabel {{ background: transparent; border: none; }}
-            QFrame#card QLabel#muted {{ color: {c['muted']}; }}
-            QFrame#card QLabel#configText {{ background: {c['bg']}; border: 1px solid {c['border']};
-                border-radius: 8px; padding: 10px 14px; }}
-            QLabel#switchBrand {{ font-size: 22px; font-weight: 700; }}
-            QLabel#panelTitle {{ font-size: 18px; font-weight: 700; }}
-            QLabel#statCount {{ font-size: 20px; font-weight: 700; }}
-            QFrame#card QLabel#countBadge {{ background: {c['fill']}; color: {c['nav_ink']}; border-radius: 6px;
-                padding: 4px 12px; font-weight: 700; min-width: 28px; }}
-            QLineEdit#field {{ padding: 6px 10px; border: 1px solid {c['border']};
-                border-radius: 7px; background: {c['surface']}; color: {c['ink']}; font-size: 14px; }}
-            QLineEdit#field:focus {{ border: 1px solid {BLUE}; }}
-            QToolButton#runButton {{ background: {BLUE}; color: white; border: none;
-                border-radius: 7px; font-size: 14px; font-weight: 600; padding: 8px 18px; }}
-            QToolButton#runButton:hover {{ background: #006ee6; }}
+            QFrame#detailBox {{ background: {c['surface']}; border: 1px solid {c['border']};
+                border-radius: 10px; }}
+            QFrame#tile {{ background: {c['canvas']}; border: none; border-radius: 7px; }}
+            QFrame#divider {{ background: {c['border']}; border: none; }}
+            QLineEdit#field, QLineEdit#search, QFrame#chipField {{ padding: 0 10px;
+                border: 1px solid {c['field']}; border-radius: 8px; background: {c['surface']};
+                color: {c['ink']}; font-size: 13px; }}
+            QFrame#chipField {{ padding: 0; }}
+            QLineEdit#search {{ padding: 0 6px; background: {c['canvas']};
+                border-color: {c['border']}; }}
+            QLineEdit#chipEdit {{ background: transparent; border: none; padding: 0; }}
+            QLineEdit#field:focus, QLineEdit#search:focus {{ border: 1px solid {c['accent']}; }}
+            QToolButton#hostChip {{ background: {c['fill']}; color: {c['accent']}; border: none;
+                border-radius: 6px; padding: 4px 8px; font-size: 12px; font-weight: 600;
+                font-family: 'JetBrains Mono', Menlo, monospace; }}
+            QToolButton#hostChip:hover {{ background: {c['select']}; }}
+            QToolButton#runButton {{ background: {c['accent']}; color: white; border: none;
+                border-radius: 8px; font-weight: 600; padding: 0 14px; }}
+            QToolButton#runButton:hover {{ background: #1d4ed8; }}
             QToolButton#runButton:disabled {{ background: {c['border']}; color: {c['muted']}; }}
-            QToolButton#ghostButton {{ background: transparent; border: 1px solid {c['border']};
-                border-radius: 7px; padding: 5px 12px; font-weight: 600; }}
-            QToolButton#ghostButton:hover {{ background: {c['fill']}; }}
-            QToolButton#ghostButton:checked {{ background: {c['fill']}; border-color: {BLUE}; }}
-            QToolButton#portChip {{ background: {BLUE}; color: #ffffff; border: none;
-                border-radius: 13px; padding: 4px 12px; font-weight: 600; }}
-            QToolButton#portChip:hover {{ background: #006ee6; }}
+            QToolButton#ghostButton {{ background: {c['surface']}; border: 1px solid {c['field']};
+                border-radius: 8px; padding: 7px 12px; font-weight: 500; }}
+            QToolButton#ghostButton:hover {{ background: {c['hover']}; }}
+            QToolButton#ghostButton:checked {{ background: {c['fill']}; border-color: {c['accent']}; }}
+            QToolButton#ghostButton:disabled {{ color: {c['line']}; }}
+            QToolButton#portChip {{ background: {c['accent']}; color: #ffffff; border: none;
+                border-radius: 6px; padding: 5px 10px; font-size: 12px; font-weight: 600; }}
+            QToolButton#portChip:hover {{ background: #1d4ed8; }}
             QToolButton#removeButton {{ background: transparent; border: none; border-radius: 6px;
-                padding: 4px; }}
-            QToolButton#removeButton:hover {{ background: {c['fill']}; }}
+                padding: 6px; }}
+            QToolButton#removeButton:hover {{ background: {c['hover']}; }}
             QScrollArea#pageScroll, QWidget#switchContent,
             QScrollArea#panelScroll,
             QScrollArea#panelScroll > QWidget {{
                 background: transparent; border: none; }}
             QTableView#macTable {{ background: {c['surface']}; color: {c['ink']}; border: none;
-                selection-background-color: {c['select']}; selection-color: {c['selected_ink']}; }}
-            QTableView#macTable::item {{ border-bottom: 1px solid {c['border']}; padding: 0 8px; }}
-            QTableView#macTable QHeaderView::section {{ background: {c['bg']}; color: {c['ink']};
-                border: none; border-bottom: 1px solid {c['border']}; padding: 6px 8px;
-                font-weight: 700; }}
+                selection-background-color: {c['select']}; selection-color: {c['selected_ink']};
+                outline: none; }}
+            QTableView#macTable::item {{ border-bottom: 1px solid {c['border']}; padding: 0 17px; }}
+            QTableView#macTable::item:selected {{ background: {c['select']}; color: {c['selected_ink']}; }}
+            QTableView#macTable QHeaderView {{ background: {c['canvas']}; border: none; }}
+            QTableView#macTable QHeaderView::section {{ background: {c['canvas']}; color: {c['muted']};
+                border: none; border-bottom: 1px solid {c['border']}; padding: 9px 20px;
+                font-size: 12px; font-weight: 500; }}
+            QScrollBar {{ background: transparent; border: none; }}
+            QScrollBar:vertical {{ width: 10px; }}
+            QScrollBar:horizontal {{ height: 10px; }}
+            QScrollBar::handle {{ background: {c['field']}; border-radius: 3px; margin: 2px; }}
+            QScrollBar::handle:vertical {{ min-height: 30px; }}
+            QScrollBar::handle:horizontal {{ min-width: 30px; }}
+            QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
+            QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
         """)
+        self._fill_kind_legend()
         for chart in (getattr(self, "chart_in", None), getattr(self, "chart_out", None)):
             if chart is not None:
                 chart.colors = c
                 chart.update()
         if self.sections:
-            self._fill_legend(self._all_kinds())
             if self.panel is not None and self.panel.current is not None:
+                self._shown = None  # the state's colours are the theme's
                 self._show_port(self.panel.current)
 
     def _toggle_reveal(self, checked: bool = False, reveal: bool | None = None) -> None:
@@ -1430,38 +1600,108 @@ class SwitchPanelWindow(QWidget):
             reveal = self.community.echoMode() == QLineEdit.EchoMode.Password
         self.community.setEchoMode(QLineEdit.EchoMode.Normal if reveal
                                    else QLineEdit.EchoMode.Password)
-        colors = getattr(self, "_colors", theme_colors(False))
+        colors = getattr(self, "_colors", palette(False))
         self.reveal.setIcon(glyphs.icon("eyeoff" if reveal else "eye", colors["muted"], 16))
 
-    def _all_kinds(self) -> set[str]:
-        return {kind for section in self.sections.values() for kind in section.panel.kinds.values()}
+    # --- the port detail's card ---
 
-    def _fill_legend(self, kinds: set[str]) -> None:
-        while self._legend.count():
-            item = self._legend.takeAt(0)
-            if item.widget():
-                item.widget().hide()
-                item.widget().deleteLater()
-        ink = self._colors["ink"]
+    def _open_detail(self) -> None:
+        """The card next to the port picked, where all of it can be seen."""
+        self.detail_box.show()
+        self._place_detail(settle=True)
 
-        def entry(pixmap, text: str, row: int, column: int) -> None:
-            icon = QLabel()
-            icon.setPixmap(pixmap)
-            holder = QWidget()
-            holder_layout = QHBoxLayout(holder)
-            holder_layout.setContentsMargins(0, 0, 0, 0)
-            holder_layout.setSpacing(6)
-            holder_layout.addWidget(icon)
-            holder_layout.addWidget(QLabel(text))
-            holder_layout.addStretch(1)
-            self._legend.addWidget(holder, row, column)
+    def close_detail(self) -> None:
+        """Put the card away; its port stays picked."""
+        focused = QApplication.focusWidget()
+        if focused is not None and self.detail_box.isAncestorOf(focused):
+            # Left to Qt, the focus goes to some field and the page scrolls to it.
+            self._page.setFocus()
+        self.detail_box.hide()
 
-        for column, (state, label) in enumerate(STATE_LABELS.items()):
-            entry(glyphs.pixmap("dot", STATE_COLORS[state], 14), label, 0, column)
-        shown = [(glyph, label) for kind, (glyph, label) in KINDS.items() if kind in kinds]
-        for n, (glyph, label) in enumerate(shown):
-            entry(glyphs.pixmap(glyph, ink, 16), label, 1 + n // LEGEND_COLUMNS,
-                  n % LEGEND_COLUMNS)
+    def _forget_port(self) -> None:
+        """No port picked: its details gone, not only out of sight."""
+        self.close_detail()
+        self._clear_details()
+
+    def _drop_port_of(self, ip: str) -> None:
+        """The graph and the MAC table off a port of `ip` that's gone."""
+        if self._graph_ip == ip:
+            self._reset_graph()
+        if self.mac_proxy.port is not None and self.mac_proxy.port[0] == ip:
+            self.show_all_macs()
+
+    def _port_rect(self) -> QRect | None:
+        """The picked port's box on the page, or the edge it's scrolled
+        behind when its panel scrolls sideways."""
+        section = self._active
+        port = section.panel.current if section is not None else None
+        rect = section.panel.rect_of(port) if port is not None else None
+        if rect is None:
+            return None
+        content, view = self._page.widget(), section.scroll.viewport()
+        rect = rect.toAlignedRect().translated(section.panel.mapTo(content, QPoint(0, 0)))
+        shown = QRect(view.mapTo(content, QPoint(0, 0)), view.size())
+        left = min(max(rect.left(), shown.left()), shown.right())
+        right = min(max(rect.right(), shown.left()), shown.right())
+        return QRect(QPoint(left, rect.top()), QPoint(right, rect.bottom()))
+
+    def _place_detail(self, settle: bool = False) -> None:
+        """Put the card to the right of its port, or to its left without
+        room there; under or over a port in a single row. It keeps its side
+        and its height beside the port from one poll to the next, unless it
+        would leave the page; `settle` picks them, with the card in view if
+        its port is."""
+        if self.detail_box.isHidden():
+            return
+        port = self._port_rect()
+        if port is None:
+            return
+        content = self._page.widget()
+        height = self.detail_box.fitting_height(DETAIL_WIDTH)
+        # Within what shows of the page too: it never scrolls sideways, and
+        # a window narrower than its content would cut the card.
+        seen = self._page.viewport().rect().translated(-content.pos())
+        furthest = min(content.width(), seen.width()) - DETAIL_MARGIN - DETAIL_WIDTH
+        if self._detail_side == "over" and port.top() - DETAIL_GAP - height < DETAIL_MARGIN:
+            settle = True  # a poll's new rows don't fit above it: another side
+        if settle:
+            # A port in a single row: under it, or over it, with the next
+            # ones in reach. None: beside the port, like in two rows.
+            low, high = ((seen.top(), seen.bottom()) if seen.intersects(port)
+                         else (0, self._tables_card.y()))
+            under = port.bottom() + 1 + DETAIL_GAP
+            self._detail_side = None
+            if self._active.panel.in_one_row(self._active.panel.current):
+                if under + height <= high - DETAIL_MARGIN:
+                    self._detail_side = "under"
+                elif port.top() - DETAIL_GAP - height >= low + DETAIL_MARGIN:
+                    self._detail_side = "over"
+        if self._detail_side:
+            y = (port.bottom() + 1 + DETAIL_GAP if self._detail_side == "under"
+                 else port.top() - DETAIL_GAP - height)
+            self.detail_box.setGeometry(max(DETAIL_MARGIN, min(port.left(), furthest)), y,
+                                        DETAIL_WIDTH, height)
+            return
+        x = port.right() + 1 + DETAIL_GAP
+        if x > furthest:
+            x = max(DETAIL_MARGIN, port.left() - DETAIL_GAP - DETAIL_WIDTH)
+        # Above the tables if it fits there: a row clicked in them opens it,
+        # and the next row should still be in reach.
+        top, bottom = DETAIL_MARGIN, self._tables_card.y() - DETAIL_MARGIN
+        if bottom - top < height:
+            bottom = content.height() - DETAIL_MARGIN
+        if settle:
+            y = port.top()
+            if seen.intersects(port):
+                y = max(seen.top() + DETAIL_MARGIN, min(y, seen.bottom() - DETAIL_MARGIN - height))
+            self._detail_drop = max(top, min(y, bottom - height)) - port.top()
+        y = max(top, min(port.top() + self._detail_drop, bottom - height))
+        self.detail_box.setGeometry(x, y, DETAIL_WIDTH, height)
+
+    def _hover_text(self, port: PortInfo) -> str:
+        """The port's tooltip, unless its card, saying more, is open there."""
+        current = self.panel.current if self.panel else None
+        return "" if port is current and not self.detail_box.isHidden() else self._tooltip(port)
 
     # --- the community each switch answers to ---
 
@@ -1500,14 +1740,14 @@ class SwitchPanelWindow(QWidget):
     def _add_section(self, ip: str) -> SwitchSection:
         section = SwitchSection(ip)
         section.remove.setIcon(glyphs.icon("close", self._colors["muted"], 14))
-        section.panel.describe = self._tooltip
+        section.panel.describe = self._hover_text
         section.panel.selected.connect(lambda port, s=section: self._select(s, port))
-        section.panel.reclicked.connect(lambda port, s=section: self._toggle_port_filter(s, port))
+        section.panel.reclicked.connect(lambda port, s=section: self._reclick(s, port))
+        section.panel.missed.connect(self.close_detail)
+        section.scroll.horizontalScrollBar().valueChanged.connect(lambda: self._place_detail())
         section.remove_requested.connect(self.remove_switch)
         section.config_requested.connect(self.show_full_config)
         section.edit_requested.connect(self.edit_switch)
-        section.full_config.setIcon(glyphs.icon("terminal", self._colors["ink"], 14))
-        section.edit.setIcon(glyphs.icon("settings", self._colors["ink"], 14))
         section.scroll.installEventFilter(self)  # refit the ports when its width changes
         self.sections[ip] = section
         self._sections_box.addWidget(section)
@@ -1522,29 +1762,29 @@ class SwitchPanelWindow(QWidget):
         if section is None:
             return
         self._stop_threads(section)
+        if self._active is section:
+            self._active = next(iter(self.sections.values()), None)
+            self._forget_port()
         section.scroll.removeEventFilter(self)
         self._sections_box.removeWidget(section)
         section.hide()
         section.deleteLater()
-        if self._graph_ip == ip:
-            self._reset_graph()
-        if self._active is section:
-            self._active = next(iter(self.sections.values()), None)
-            self._clear_details("Click a port to see its details.")
-        if self.mac_proxy.port is not None and self.mac_proxy.port[0] == ip:
-            self.show_all_macs()
+        self._drop_port_of(ip)
         self._after_sections_changed()
         self._fill_macs()
         self._update_counts()
-        self._fill_legend(self._all_kinds())
         self._update_status()
         if not self.sections:
             self._poll_timer.stop()
 
     def _after_sections_changed(self) -> None:
         empty = not self.sections
+        self._empty.setVisible(empty)
         self.empty_title.setVisible(empty)
-        self.empty_subtitle.setVisible(empty)
+        self.legend.setVisible(not empty)
+        self.hosts.set_chips(list(self.sections))
+        for section in self.sections.values():  # one alone goes by its chip
+            section.remove.setVisible(self._multi())
         self.mac_view.setColumnHidden(SWITCH_COLUMN, not self._multi())
         self.neighbor_view.setColumnHidden(SWITCH_COLUMN, not self._multi())
         for table in self._port_tables.values():
@@ -1674,18 +1914,18 @@ class SwitchPanelWindow(QWidget):
         already shown is read again); with nothing typed, read them all again."""
         hosts = parse_hosts(self.host.text())
         if not hosts and not self.sections:
-            self.status.setText("✗ Type a switch's IP address.")
+            self._complain("✗ Type a switch's IP address.")
             return
         for ip in hosts:
             try:
                 if ipaddress.ip_address(ip).version != 4:
                     raise ValueError
             except ValueError:
-                self.status.setText(f"✗ \"{ip}\" is not an IPv4 address.")
+                self._complain(f"✗ \"{ip}\" is not an IPv4 address.")
                 return
         communities = snmp.parse_communities(self.community.text())
         if not communities:
-            self.status.setText("✗ Type an SNMP community.")
+            self._complain("✗ Type an SNMP community.")
             return
         self._communities = communities
         self.host.clear()  # ready for the next one
@@ -1724,20 +1964,32 @@ class SwitchPanelWindow(QWidget):
     def _update_busy(self) -> None:
         self.button.setEnabled(not any(s.thread is not None for s in self.sections.values()))
 
+    def _complain(self, text: str) -> None:
+        self.status.setText(text)
+        self.notice.say(text, "error")
+        self.notice.show()
+
     def _update_status(self) -> None:
-        lines = []
+        lines, notes = [], []
         for section in self.sections.values():
             prefix = f"{section.name}: " if self._multi() else ""
             if section.error:
                 lines.append(f"✗ {section.ip}: {section.error}.")
+                notes.append((lines[-1], "error"))
             elif section.info is not None:
                 info = section.info
                 version = "v2c" if info.version == switch_ports.VERSION_2C else "v1"
-                lines.append(f"{prefix}{len(info.ports)} ports / SNMP{version} / "
+                lines.append(f"{prefix}{len(info.ports)} ports · SNMP{version} · "
                              f"{len(info.mac_table)} MACs learned")
             elif section.thread is not None:
                 lines.append(f"Reading the ports of {section.ip} over SNMP…")
-        self.status.setText("\n".join(lines))
+                notes.append((lines[-1], "busy"))
+        self.status.setText(lines[0] if len(lines) == 1 else f"{len(lines)} switches" if lines else "")
+        self.status.setToolTip("\n".join(lines))
+        if notes:
+            notes.sort(key=lambda note: note[1] != "error")
+            self.notice.say(notes[0][0], notes[0][1], "\n".join(text for text, _ in notes[1:]))
+        self.notice.setVisible(bool(notes))
 
     def _keep_scroll(self) -> Callable[[], None]:
         """Note where the page and the MAC table are scrolled; the returned
@@ -1777,24 +2029,20 @@ class SwitchPanelWindow(QWidget):
         if info.community:
             self._remember(info.ip, info.community)
         self._mark_errors(section, time.monotonic())
-        section.title.setText(" · ".join(part for part in (info.name, info.model) if part)
-                              or info.ip)
-        section.subtitle.setText(" · ".join(
-            [info.ip, "Front panel"] + ([f"Serial {info.serial}"] if info.serial else [])))
+        section.show_model(info)
         kinds = {port.if_index: kind for port in info.ports + info.lags
                  if (kind := device_kind(port, self._vendor_lookup))}
-        section.panel.set_available_width(section.scroll.width())
         section.panel.set_ports(info, kinds)
-        section.fit_scroll()
+        section.fit(self._bar_room())
         self._update_counts()
-        self._fill_legend(self._all_kinds())
         self._update_status()
         self._fill_macs()
         if section is self._active:
             if section.panel.current is not None:
                 self._show_port(section.panel.current)
             else:
-                self._clear_details("Click a port to see its details.")
+                self._forget_port()
+                self._drop_port_of(info.ip)
         section.last_full = time.monotonic()
         self.graph_card.setVisible(True)  # stays from now on: no jump when a port is picked
         self._restart_live()
@@ -1806,7 +2054,33 @@ class SwitchPanelWindow(QWidget):
             for port in section.info.ports if section.info else []:
                 counts[port.state] += 1
         for state, card in self.stats.items():
-            card.count.setText(str(counts[state]))
+            card.set_count(counts[state])
+        self._fill_kind_legend()
+
+    def _fill_kind_legend(self) -> None:
+        """Name the device icons on the panels; left alone when they're the
+        same ones in the same colour."""
+        kinds = {kind for section in self.sections.values() for kind in section.panel.kinds.values()}
+        shown = (self._colors["ink"], *(kind for kind in KINDS if kind in kinds))
+        if shown == self._legend_shown:
+            return
+        self._legend_shown = shown
+        while self._kind_legend.count():
+            widget = self._kind_legend.takeAt(0).widget()
+            widget.hide()
+            widget.deleteLater()
+        for n, kind in enumerate(shown[1:]):
+            glyph, label = KINDS[kind]
+            icon, text, entry = QLabel(), QLabel(label), QWidget()
+            icon.setPixmap(glyphs.pixmap(glyph, shown[0], 16))
+            text.setObjectName("legendText")
+            row = QHBoxLayout(entry)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(6)
+            row.addWidget(icon)
+            row.addWidget(text)
+            self._kind_legend.addWidget(entry, *divmod(n, LEGEND_COLUMNS),
+                                        Qt.AlignmentFlag.AlignLeft)
 
     # --- live refresh ---
 
@@ -1892,9 +2166,9 @@ class SwitchPanelWindow(QWidget):
         if self._mark_errors(section, now):
             changed = True
         if changed:
-            self._update_counts()
             section.panel.kinds = {port.if_index: kind for port in section.info.ports + section.info.lags
                                    if (kind := device_kind(port, self._vendor_lookup))}
+            self._update_counts()
         section.panel.update()
         self._fill_port_tables()
         if section is self._active and section.panel.current is not None:
@@ -1924,9 +2198,17 @@ class SwitchPanelWindow(QWidget):
         if event.type() == QEvent.Type.Resize:
             for section in self.sections.values():
                 if obj is section.scroll and section.info is not None:
-                    section.panel.set_available_width(section.scroll.width())
-                    section.fit_scroll()
+                    section.fit(self._bar_room())
+        if obj is self._page.widget() and event.type() in (QEvent.Type.Resize, QEvent.Type.LayoutRequest):
+            self._settled.start()
         return False
+
+    def _bar_room(self) -> int:
+        """The width the page's scroll bar would take if it came now. The
+        boxes are sized without it, shown or not: taller ones could bring the
+        bar, which narrows them, which takes it away again, without end."""
+        bar = self._page.verticalScrollBar().sizeHint().width()
+        return max(0, min(bar, self._page.widget().width() - (self._page.width() - bar)))
 
     # --- MAC table ---
 
@@ -1965,51 +2247,45 @@ class SwitchPanelWindow(QWidget):
         shown, total = self.mac_proxy.rowCount(), self.mac_model.rowCount()
         self.mac_count.setText(str(total) if shown == total else f"{shown} / {total}")
         self.mac_count.setToolTip(f"{shown} of {total} MACs shown")
+        self._update_shown()
 
     def _filter_port(self, section: SwitchSection, port: PortInfo) -> None:
         """The MAC table shows `port`'s MACs only."""
         name = f"{section.name} {port.name}" if self._multi() else port.name
         self.port_chip.setText(f"Port {name}")
-        self.port_chip.setVisible(True)
+        self.port_chip.setToolTip(f"Showing the MACs of {name} only: click to show every port's")
         self.mac_proxy.set_port((section.ip, port.if_index))
+        self._show_chip()
         self._filter_macs()
 
-    def _toggle_port_filter(self, section: SwitchSection, port: PortInfo) -> None:
-        """The selected port clicked again: every MAC, or its own again."""
-        if self.mac_proxy.port == (section.ip, port.if_index):
-            self.show_all_macs()
-        else:
+    def _reclick(self, section: SwitchSection, port: PortInfo) -> None:
+        """The selected port clicked again: its card away, and every MAC in
+        the table; once more, both back."""
+        if self.detail_box.isHidden():
+            self._open_detail()
             self._filter_port(section, port)
+        else:
+            self.close_detail()
+            self.show_all_macs()
 
     def show_all_macs(self) -> None:
         """Every port's MACs again (the chip's ×)."""
-        self.port_chip.setVisible(False)
         self.mac_proxy.set_port(None)
+        self._show_chip()
         self._filter_macs()
 
     # --- LLDP / CDP neighbours ---
 
-    def _build_neighbor_card(self) -> QFrame:
+    def _build_neighbors(self) -> None:
         """Every switch's LLDP / CDP neighbours, one row each."""
-        title = QLabel("LLDP / CDP Neighbors")
-        title.setObjectName("panelTitle")
         self.neighbor_search = QLineEdit()
-        self.neighbor_search.setObjectName("field")
+        self.neighbor_search.setObjectName("search")
         self.neighbor_search.setPlaceholderText("Search neighbor, port, IP or platform")
         self.neighbor_search.setClearButtonEnabled(True)
-        self.neighbor_search.setMinimumWidth(320)
         self._neighbor_search_icon = QAction(self.neighbor_search)
         self.neighbor_search.addAction(self._neighbor_search_icon,
                                        QLineEdit.ActionPosition.LeadingPosition)
         self.neighbor_search.textChanged.connect(self._filter_neighbors)
-        self.neighbor_count = QLabel("0")
-        self.neighbor_count.setObjectName("countBadge")
-        self.neighbor_count.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        top = QHBoxLayout()
-        top.addWidget(title)
-        top.addStretch(1)
-        top.addWidget(self.neighbor_search)
-        top.addWidget(self.neighbor_count)
         self.neighbor_model = QStandardItemModel(0, len(NEIGHBOR_COLUMNS), self)
         self.neighbor_model.setHorizontalHeaderLabels(NEIGHBOR_COLUMNS)
         self.neighbor_proxy = NeighborFilter(self)
@@ -2026,53 +2302,132 @@ class SwitchPanelWindow(QWidget):
         view.setWordWrap(False)  # "Ten-GigabitEthernet2/0/25" on one line
         view.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         view.verticalHeader().setVisible(False)
-        view.verticalHeader().setDefaultSectionSize(28)
+        view.verticalHeader().setDefaultSectionSize(36)
         header = view.horizontalHeader()
         header.setStretchLastSection(True)
         header.setHighlightSections(False)
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        for column, width in enumerate((150, 200, 220, 220, 130, 320, 90)):
+        for column, width in enumerate((170, 150, 230, 180, 170, 320, 90)):
             header.resizeSection(column, width)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         view.setColumnHidden(SWITCH_COLUMN, True)  # until there are two
         view.clicked.connect(self._neighbor_clicked)
-        self.neighbor_status = QLabel("")
-        self.neighbor_status.setObjectName("muted")
+        self._protocol_tag = TagDelegate(view)
+        view.setItemDelegateForColumn(len(NEIGHBOR_COLUMNS) - 1, self._protocol_tag)
+        #: Why there are none, when there are none.
+        self.neighbor_status = QLabel("", self)
+        self.neighbor_status.hide()
+
+    def _build_tabs(self) -> QFrame:
+        """The four tables in one card: a tab each with how many rows it
+        has, the search of the one shown, and a line under it."""
+        ports = self._port_tables
+        self._pages = [
+            ("LLDP / CDP neighbors", "neighbor", self.neighbor_view, self.neighbor_search),
+            ("MAC address table", "MAC", self.mac_view, self.mac_search),
+            ("Speed / bandwidth", "port", ports["bandwidth"]["view"], ports["bandwidth"]["search"]),
+            ("Broadcast storm", "port", ports["broadcast"]["view"], ports["broadcast"]["search"])]
+        self.tabs = [Tab(title) for title, *_ in self._pages]
+        self.neighbor_count, self.mac_count = self.tabs[0].badge, self.tabs[1].badge
+        ports["bandwidth"]["count"], ports["broadcast"]["count"] = (t.badge for t in self.tabs[2:])
+        bar = QHBoxLayout()
+        bar.setContentsMargins(20, 0, 20, 0)
+        bar.setSpacing(14)
+        group = QButtonGroup(self)
+        for n, tab in enumerate(self.tabs):
+            group.addButton(tab, n)
+            bar.addWidget(tab)
+        bar.addStretch(1)
+        bar.addWidget(self.port_chip)
+        self._searches, self._tables = QStackedWidget(), QStackedWidget()
+        for _, _, view, search in self._pages:
+            self._searches.addWidget(search)
+            self._tables.addWidget(view)
+        self._searches.setFixedHeight(32)
+        # Gives way to the port's chip in a narrow window, whose page would
+        # else be wider than it.
+        self._searches.setMinimumWidth(48)
+        self._searches.setMaximumWidth(300)
+        self._searches.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        bar.addWidget(self._searches, 100)
+        group.idClicked.connect(self._show_tab)
+        self.shown = QLabel()
+        self.shown.setObjectName("muted")
+        foot = QHBoxLayout()
+        foot.setContentsMargins(20, 9, 20, 10)
+        foot.addWidget(self.shown, 1)
+        foot.addWidget(self.status)
+        line = QFrame()
+        line.setObjectName("divider")
+        line.setFixedHeight(1)
         card = QFrame()
         card.setObjectName("card")
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(18, 14, 18, 12)
-        card_layout.setSpacing(10)
-        card_layout.addLayout(top)
-        card_layout.addWidget(view, 1)
-        card_layout.addWidget(self.neighbor_status)
-        card.setMinimumHeight(260)
+        # A set height: the rows change every poll, and the page under a
+        # scrolled reader mustn't grow or shrink with them.
+        card.setMinimumHeight(380)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setSpacing(0)
+        layout.addLayout(bar)
+        layout.addWidget(line)
+        layout.addWidget(self._tables, 1)
+        layout.addLayout(foot)
+        self.tabs[0].setChecked(True)
+        self._show_tab(0)
         return card
 
-    def _build_port_table(self, key: str, title_text: str, placeholder: str,
+    def _show_tab(self, n: int) -> None:
+        self._searches.setCurrentIndex(n)
+        self._tables.setCurrentIndex(n)
+        self._show_chip()
+        self._update_shown()
+
+    def _show_chip(self) -> None:
+        """The port's chip belongs to the MAC table, the one it narrows."""
+        self.port_chip.setVisible(self.mac_proxy.port is not None and self._tables.currentIndex() == 1)
+
+    def _update_shown(self) -> None:
+        """The line under the table shown: how many rows, and what of them."""
+        if not hasattr(self, "shown"):
+            return
+        at = self._tables.currentIndex()
+        _, noun, view, _ = self._pages[at]
+        shown, total = view.model().rowCount(), view.model().sourceModel().rowCount()
+        text = f"Showing {shown} of {total} {noun}{'s' if total != 1 else ''}" if total else ""
+        note = (self.neighbor_status if at == 0 else self._port_tables["bandwidth"]["status"] if at == 2
+                else self._port_tables["broadcast"]["status"] if at == 3 else None)
+        self.shown.setText(" · ".join(part for part in (text, note.text() if note else "") if part))
+
+    def _mark_rows(self) -> None:
+        """Select the port shown in the tables that have a row for it."""
+        port = self.panel.current if self.panel else None
+        views = [self.neighbor_view] + [table["view"] for table in self._port_tables.values()]
+        for view in views:
+            model, found = view.model(), None
+            for row in range(model.rowCount()) if port else ():
+                if (model.index(row, SWITCH_COLUMN).data(Qt.ItemDataRole.UserRole + 1) == self._active.ip
+                        and model.index(row, PORT_COLUMN).data(Qt.ItemDataRole.UserRole + 1)
+                        == port.if_index):
+                    found = row
+                    break
+            if found is None:
+                view.clearSelection()
+            elif not view.selectionModel().isRowSelected(found, QModelIndex()):
+                view.selectRow(found)
+
+    def _build_port_table(self, key: str, placeholder: str,
                           columns: tuple[str, ...], widths: tuple[int, ...],
-                          sort_column: int) -> QFrame:
-        """A card with a searchable table of one row per port; a click on a
+                          sort_column: int) -> None:
+        """A searchable table of one row per port; a click on a
         row selects that port on the panel."""
         if not hasattr(self, "_port_tables"):
             self._port_tables: dict[str, dict] = {}
-        title = QLabel(title_text)
-        title.setObjectName("panelTitle")
         search = QLineEdit()
-        search.setObjectName("field")
+        search.setObjectName("search")
         search.setPlaceholderText(placeholder)
         search.setClearButtonEnabled(True)
-        search.setMinimumWidth(320)
         icon = QAction(search)
         search.addAction(icon, QLineEdit.ActionPosition.LeadingPosition)
-        count = QLabel("0")
-        count.setObjectName("countBadge")
-        count.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        top = QHBoxLayout()
-        top.addWidget(title)
-        top.addStretch(1)
-        top.addWidget(search)
-        top.addWidget(count)
         model = QStandardItemModel(0, len(columns), self)
         model.setHorizontalHeaderLabels(columns)
         proxy = NeighborFilter(self)  # search any cell, sort on each cell's key
@@ -2089,7 +2444,7 @@ class SwitchPanelWindow(QWidget):
         view.setWordWrap(False)
         view.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         view.verticalHeader().setVisible(False)
-        view.verticalHeader().setDefaultSectionSize(28)
+        view.verticalHeader().setDefaultSectionSize(36)
         header = view.horizontalHeader()
         header.setStretchLastSection(True)
         header.setHighlightSections(False)
@@ -2098,25 +2453,13 @@ class SwitchPanelWindow(QWidget):
             header.resizeSection(column, width)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         view.setColumnHidden(SWITCH_COLUMN, True)  # until there are two
-        status = QLabel("")
-        status.setObjectName("muted")
-        table = {"model": model, "proxy": proxy, "view": view, "search": search, "count": count,
+        status = QLabel("", self)
+        status.hide()
+        table = {"model": model, "proxy": proxy, "view": view, "search": search,
                  "icon": icon, "status": status}
         self._port_tables[key] = table
         search.textChanged.connect(lambda text: self._filter_port_table(key, text))
         view.clicked.connect(lambda index: self._port_row_clicked(proxy, index))
-        card = QFrame()
-        card.setObjectName("card")
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(18, 14, 18, 12)
-        card_layout.setSpacing(10)
-        card_layout.addLayout(top)
-        card_layout.addWidget(view, 1)
-        card_layout.addWidget(status)
-        # A set height: its rows change every poll, and the page under a
-        # scrolled reader mustn't grow or shrink with them.
-        card.setFixedHeight(300)
-        return card
 
     def _bandwidth_rows(self, section: SwitchSection) -> list[tuple[PortInfo, list[tuple[str, object]], str]]:
         """Each linked port's speed and traffic: (port, [(text, sort key)], colour)."""
@@ -2196,7 +2539,7 @@ class SwitchPanelWindow(QWidget):
                     item.setText(text)
                 item.setData(sort_key, Qt.ItemDataRole.UserRole)
                 if column >= 3:
-                    item.setForeground(QBrush(QColor(color)) if color else QBrush())
+                    item.setData(QBrush(QColor(color)) if color else None, Qt.ItemDataRole.ForegroundRole)
             items[SWITCH_COLUMN].setData(section.ip, Qt.ItemDataRole.UserRole + 1)
             items[PORT_COLUMN].setData(port.if_index, Qt.ItemDataRole.UserRole + 1)
             if rebuild:
@@ -2230,9 +2573,11 @@ class SwitchPanelWindow(QWidget):
                         for row in range(table["model"].rowCount())]
             busy = sum(1 for percent in percents if percent >= BUSY_PERCENT)
             table["status"].setText(
-                f"{total} linked port(s) · {busy} at {BUSY_PERCENT} % or more of their speed"
+                f"{busy} at {BUSY_PERCENT} % or more of their speed"
                 if any(percent >= 0 for percent in percents) else
                 "Measuring: traffic rates show after two polls")
+        self._mark_rows()
+        self._update_shown()
 
     def _port_row_clicked(self, proxy, index: QModelIndex) -> None:
         """Show the port of the clicked row."""
@@ -2270,6 +2615,9 @@ class SwitchPanelWindow(QWidget):
                                  else (256,), Qt.ItemDataRole.UserRole)
                 for column in (1, 3, 4):
                     items[column].setFont(mono)
+                name_font = QFont(self.neighbor_view.font())
+                name_font.setWeight(QFont.Weight.DemiBold)
+                items[2].setFont(name_font)
                 self.neighbor_model.appendRow(items)
         self.neighbor_view.setSortingEnabled(True)
         self._filter_neighbors(self.neighbor_search.text())
@@ -2284,6 +2632,8 @@ class SwitchPanelWindow(QWidget):
         self.neighbor_status.setText(
             "" if total or not answered else
             "No LLDP or CDP neighbors heard: LLDP may be off, or the switch doesn't share it over SNMP")
+        self._mark_rows()
+        self._update_shown()
 
     def _neighbor_clicked(self, index: QModelIndex) -> None:
         """Show the port the clicked neighbour is heard on."""
@@ -2316,6 +2666,8 @@ class SwitchPanelWindow(QWidget):
         self._active = section
         self._filter_port(section, port)
         self._show_port(port)
+        self._open_detail()
+        self._mark_rows()
 
     def _tooltip(self, port: PortInfo) -> str:
         section = next((s for s in self.sections.values()
@@ -2346,6 +2698,8 @@ class SwitchPanelWindow(QWidget):
             lines.append(f"{len(port.macs)} MACs")
         if section is not None and section.panel.kinds.get(port.if_index) == "hub":
             lines.append("Several devices: a hub or unmanaged switch")
+        elif section is not None and (kind := section.panel.kinds.get(port.if_index)) and kind != "lag":
+            lines.append(KINDS[kind][1])
         return "\n".join(lines)
 
     def detail_rows(self) -> dict[str, str]:
@@ -2353,53 +2707,45 @@ class SwitchPanelWindow(QWidget):
         rows = {}
         for index in range(self.details.count()):
             cell = self.details.itemAt(index).widget()
-            labels = cell.findChildren(QLabel) if cell is not None else []
-            if len(labels) >= 2:
-                rows[labels[0].text()] = labels[1].text()
+            if cell is not None:
+                rows[cell.findChild(QLabel).text()] = cell.findChild(WrapText).text()
         return rows
 
-    def _clear_details(self, message: str) -> None:
+    def _clear_details(self) -> None:
         while self.details.count():
             item = self.details.takeAt(0)
             if item.widget():
                 item.widget().hide()
                 item.widget().deleteLater()
         self._shown = None
-        self.port_title.setText("Port detail")
-        self.port_pill.setVisible(False)
-        if message:
-            self.config_button.setVisible(False)
-            self.config_box.setVisible(False)
-            note = QLabel(message)
-            note.setObjectName("muted")
-            self.details.addWidget(note, 0, 0, 1, DETAIL_COLUMNS)
 
     def _toggle_config(self, shown: bool) -> None:
         self.config_button.setText("Hide config" if shown else "Show config")
-        self.config_box.setVisible(shown and not self.config_button.isHidden())
+        self.config_box.setVisible(shown)
+        self._place_detail(settle=True)  # more to show: up, if it's under the window's edge
 
     def _add_row(self, label: str, value: str) -> None:
         """A field for the detail being worked out (see _show_port)."""
         self._rows.append((label, value))
 
-    def _place_row(self, label: str, value: str) -> QLabel:
-        """One field in the next cell of the grid: label over value."""
+    def _place_row(self, label: str, value: str) -> WrapText:
+        """One field in the next row: label, then value."""
         index = self.details.count()
         cell = QWidget()
-        layout = QVBoxLayout(cell)
+        layout = QHBoxLayout(cell)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
+        layout.setSpacing(8)
         name = QLabel(label)
         name.setObjectName("muted")
-        field = QLabel(value)
-        fonts.use_mono(field)
-        field.setMinimumWidth(1)  # a long value is cut at the cell's edge, not widening it
-        field.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        name.setFixedWidth(88)
+        name.setWordWrap(True)
+        name.setAlignment(Qt.AlignmentFlag.AlignTop)
+        field = WrapText(value)
+        field.setObjectName("monoValue" if label.startswith(MONO_FIELDS) else "value")
         layout.addWidget(name)
-        layout.addWidget(field)
-        layout.addStretch(1)
-        self.details.addWidget(cell, index // DETAIL_COLUMNS, index % DETAIL_COLUMNS,
-                               Qt.AlignmentFlag.AlignTop)
+        layout.addWidget(field, 1)
+        self.details.addWidget(cell, index, 0, Qt.AlignmentFlag.AlignTop)
+        cell.show()  # now, not by the layout later: the card's height is asked for at once
         return field
 
     def _member_lines(self, lag: PortInfo) -> list[str]:
@@ -2431,42 +2777,51 @@ class SwitchPanelWindow(QWidget):
         config = switch_ports.port_config(port)
         if self.config_text.text() != config:
             self.config_text.setText(config)
-        self.config_button.setVisible(True)
-        self.config_box.setVisible(self.config_button.isChecked())
         state = port.state
         self._rows = []
         if self._multi():
             self._add_row("Switch", self._active.name)
-        self._add_row("Port", port.name)
+        kind = self.panel.kinds.get(port.if_index, "")
+        if kind and kind not in ("hub", "lag"):
+            self._add_row("Type", KINDS[kind][1])
+        heard = [n for n in self.info.neighbors if n.if_index == port.if_index] if self.info else []
+        if port.neighbor:
+            name, _, remote = port.neighbor.partition(" (")
+            self._add_row("Neighbor", name)
+            if remote:
+                self._add_row("Remote port", remote.removesuffix(")"))
+        if port.neighbor_ip:
+            self._add_row("IP address", port.neighbor_ip)
+        if heard and (about := " · ".join(x for x in (heard[0].platform, heard[0].protocol) if x)):
+            self._add_row("Platform", about)
+        speed = " ".join(part for part in (switch_ports.format_speed(port.speed_mbps),
+                                           f"{port.duplex} duplex" if port.duplex else "") if part)
+        if port.oper_up and speed:
+            self._add_row("Speed", speed)
+        else:
+            self._add_row("Link", "up" if port.oper_up else
+                          "down" if port.admin_up else "admin down (shutdown)")
+        if port.alias:
+            self._add_row("Description", port.alias)
         if port.trunk:
             native = port.native_vlan or port.vlan
             self._add_row("VLAN", "trunk" + (f" (native {native})" if native else ""))
         elif port.vlan:
             self._add_row("VLAN", str(port.vlan)
                           + (f" · voice {port.voice_vlan}" if port.voice_vlan else ""))
-        self._add_row("Port description", port.alias or "—")
-        link = "up" if port.oper_up else "down"
-        if not port.admin_up:
-            link = "admin down (shutdown)"
-        speed = " ".join(part for part in (switch_ports.format_speed(port.speed_mbps),
-                                           f"{port.duplex} duplex" if port.duplex else "") if part)
-        self._add_row("Link", f"{link} · {speed}" if speed else link)
         if port.is_lag:
             self._add_row(f"Members ({len(port.members)})",
                           "\n".join(self._member_lines(port)) or "none on the panel")
         if port.lag:
             self._add_row("Port-channel", port.lag)
-        if port.neighbor:
-            # Name, then its port on a line of its own: they rarely fit on one.
-            self._add_row("Neighbor", port.neighbor.replace(" (", "\n(", 1))
-        if port.neighbor_ip:
-            self._add_row("Neighbor IP", port.neighbor_ip)
         known = [name for name in (self._device_lookup(mac) for mac in port.macs[:LIST_MACS])
                  if name]
-        self._add_row("Device", "\n".join(known) if known else "—")
+        if known:
+            self._add_row("Device", "\n".join(known))
         vendors = list(dict.fromkeys(v for v in (self._vendor_lookup(mac)
                                                  for mac in port.macs[:LIST_MACS]) if v))[:3]
-        self._add_row("Vendor", "\n".join(vendors) if vendors else "—")
+        if vendors:
+            self._add_row("Vendor", "\n".join(vendors))
         if port.macs:
             # A few here; the MAC table below has them all.
             lines = port.macs[:DETAIL_MACS]
@@ -2494,10 +2849,13 @@ class SwitchPanelWindow(QWidget):
                                        + (" · storm" if pps >= switch_ports.BROADCAST_STORM_PPS else ""))
         elif port.broadcast_storm:
             self._add_row("Broadcast", f"storm in the last {STORM_HOLD_SECONDS} s")
-        rate_in, rate_out = self.rates.get(port.if_index, (None, None))
-        if port.oper_up and (rate_in is not None or rate_out is not None):
-            self._add_row("Traffic", f"in {switch_ports.format_rate(rate_in) or '—'}"
-                                     f" · out {switch_ports.format_rate(rate_out) or '—'}")
+        rates = self.rates.get(port.if_index, (None, None)) if port.oper_up else (None, None)
+        busiest = max((rate for rate in rates if rate is not None), default=None)
+        for name, text in zip(self.traffic, (
+                *(switch_ports.format_rate(rate) for rate in rates),
+                f"{busiest / port.speed_mbps / 10_000:.1f}%"
+                if busiest is not None and port.speed_mbps else "")):
+            self.traffic[name].setText(text or "—")
         shown = (ip, port.if_index, port.name, state, tuple(self._rows))
         if shown == self._shown:
             return
@@ -2507,19 +2865,23 @@ class SwitchPanelWindow(QWidget):
             # The same fields (a new traffic rate, say): change the text only.
             for index, (_, value) in enumerate(rows):
                 cell = self.details.itemAt(index).widget()
-                cell.findChildren(QLabel)[1].setText(value)
+                cell.findChild(WrapText).setText(value)
             self._shown = shown
+            self._place_detail()
             return
-        self._clear_details("")
+        self._clear_details()
         self._shown = shown
-        self.port_title.setText(f"Port detail — {self._port_label(port)}")
+        self.port_title.setText(port.name)
         self.port_pill.setText(STATE_LABELS[state])
+        color = QColor(STATE_COLORS[state])
+        ink = self._colors["muted"] if state in (NOT_CONNECTED, DISABLED) else (
+            color.lighter(145) if self._dark() else color).name()
         self.port_pill.setStyleSheet(
-            f"background: {STATE_COLORS[state]}; color: #ffffff; border-radius: 8px;"
-            " padding: 4px 14px; font-weight: 700;")
-        self.port_pill.setVisible(True)
+            f"background: rgba({color.red()}, {color.green()}, {color.blue()}, 28); color: {ink};"
+            " border-radius: 9px; padding: 3px 9px; font-size: 12px; font-weight: 600;")
         for label, value in rows:
             self._place_row(label, value)
+        self._place_detail()
 
     # --- live traffic graph ---
 
@@ -2546,7 +2908,7 @@ class SwitchPanelWindow(QWidget):
         self.graph_title.setText(f"Live traffic — {self._port_label(port)}")
         self.graph_card.setVisible(True)
         for chart in (self.chart_in, self.chart_out):
-            chart.placeholder = "collecting…"
+            chart.placeholder = "Collecting…"
         self._draw_graph()
         if self.info is not None:
             self._graph_timer.start()
@@ -2593,6 +2955,13 @@ class SwitchPanelWindow(QWidget):
     def _draw_graph(self) -> None:
         self.chart_in.set_points(list(self.graph_in))
         self.chart_out.set_points(list(self.graph_out))
+
+    def keyPressEvent(self, event) -> None:
+        # Whatever has the focus: none of the fields and tables keep Esc.
+        if event.key() == Qt.Key.Key_Escape and not self.detail_box.isHidden():
+            self.close_detail()
+        else:
+            super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:
         self._poll_timer.stop()
