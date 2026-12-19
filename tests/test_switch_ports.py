@@ -3,6 +3,7 @@ its window (ui/switch_panel_window.py)."""
 
 import socket
 import threading
+import time
 
 import pytest
 from PyQt6.QtWidgets import QLabel
@@ -372,9 +373,9 @@ def test_window_runs_with_the_communities_typed(qapp, monkeypatch):
     monkeypatch.setattr(switch_panel_window, "track", lambda thread: thread)
     w = switch_panel_window.SwitchPanelWindow("10.0.0.1", ["s3cret", "public"])
     assert w.community.text() == "s3cret, public" and w.button.text() == "Run scan"
-    w.community.setText(" other ,s3cret_cc ")
+    w.community.setText(" other ,hq_ro ")
     w.button.click()
-    assert asked == [("10.0.0.1", ["other", "s3cret_cc"])]
+    assert asked == [("10.0.0.1", ["other", "hq_ro"])]
     w.sections["10.0.0.1"].thread = None
     w.community.setText(" , ")
     w.start()
@@ -1464,8 +1465,7 @@ def test_switches_are_chips_and_the_detail_follows_the_selected_one(qapp, agent,
     assert w._port_rect() is not None and _beside(w)
     assert second.mapTo(w._page.viewport(), spw.QPoint(0, 0)).y() == top  # stays under the mouse
     w.hosts._chips[0].click()  # the other one taken off: the card stays with its port
-    for _ in range(3):
-        qapp.processEvents()
+    _until(qapp, lambda: _beside(w))
     assert list(w.sections) == ["127.0.0.2"] and not w.detail_box.isHidden() and _beside(w)
     w.hosts._chips[0].click()
     assert w.sections == {} and w.detail_box.isHidden() and w.hosts._chips == []
@@ -1562,6 +1562,15 @@ def test_the_tag_tells_a_chassis_from_a_stack(qapp, model, names, tag):
     section.show_model(sp.SwitchInfo(ip="x", model=model, ports=ports))
     assert section.stack.isHidden() == (tag is None)
     assert tag is None or section.stack.text() == tag
+
+
+def _until(qapp, settled, seconds=3):
+    """Run the event loop until `settled()`: Windows takes more rounds than
+    macOS to lay a page out and fire the timers that follow."""
+    deadline = time.monotonic() + seconds
+    while not settled() and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.005)
 
 
 def _beside(w):
