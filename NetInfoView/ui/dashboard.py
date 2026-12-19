@@ -9,6 +9,7 @@ from __future__ import annotations
 import html
 import socket
 import time
+from dataclasses import replace
 from datetime import datetime
 
 from PyQt6.QtCore import (
@@ -26,7 +27,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .. import __version__
-from ..model.columns import COLUMNS
+from ..model.columns import COLUMNS, typed_name
 from ..model.samples import nice_ceiling
 from ..ping.port_scan import STATIC_PORTS, STATIC_UDP_PORTS
 from ..settings import DisplayMode
@@ -58,6 +59,10 @@ GRID_COLUMNS = {
     "failed_count": ("Failed", 64),
     "last_rtt": ("Latency", 76),
     "last_failed_on": ("Last Failed On", 150),
+    "uptime": ("Uptime", 290),
+    "cpu_usage": ("CPU", 64),
+    "memory_usage": ("Memory", 80),
+    "disk_usage": ("Disk", 64),
 }
 STRETCH_COLUMN = "hostname"
 #: Columns the grid never shows nor offers in its Columns menu. "Host Name"
@@ -1023,6 +1028,12 @@ class Dashboard(QWidget):
         self._icon(button, icon)
         return button
 
+    def show_exported(self) -> None:
+        """Say on the Export button, for a moment, that the file is saved."""
+        self.export_button.setMinimumWidth(self.export_button.width())
+        self.export_button.setText("Saved ✓")
+        self._export_label_timer.start(3000)
+
     def _menu_button(self, text: str, icon: str, actions, name: str = "") -> QToolButton:
         button = self._tool_button(text, icon, name, cls=MenuButton)
         button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -1212,10 +1223,13 @@ class Dashboard(QWidget):
         for button in (self.start_button, self.stop_button):
             heading.addWidget(button)
         heading.addSpacing(6)
-        # Export saves a CSV file straight away: no menu.
+        # Export asks where to save a CSV file: no menu.
         self.export_button = self._tool_button("Export", "export", "exportButton")
-        self.export_button.setToolTip("Save the selected rows, or every row shown, as a CSV file")
+        self.export_button.setToolTip("Save every host, with the columns shown, as a CSV file")
         self.export_button.clicked.connect(w.export_csv)
+        self._export_label_timer = QTimer(self)
+        self._export_label_timer.setSingleShot(True)
+        self._export_label_timer.timeout.connect(lambda: self.export_button.setText("Export"))
         heading.addWidget(self.export_button)
         heading.addSpacing(6)
         self.theme_switch = ThemeSwitch(w.action_dark)
@@ -1330,7 +1344,6 @@ class Dashboard(QWidget):
             seg.addWidget(button)
         filters.addWidget(segment)
 
-        filters.addWidget(self._menu_button("Filters", "filter", (w.action_hide_disabled,), "large"))
         columns = self._menu_button("Columns", "columns", (), "large")
         menu = columns.menu()
         for index, column in enumerate(COLUMNS):
@@ -1486,6 +1499,8 @@ class Dashboard(QWidget):
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         table.setItemDelegateForColumn(column_index("last_status"), StatusDelegate(table))
         table.setItemDelegateForColumn(column_index("last_rtt"), TextDelegate(table, " ms"))
+        for key in ("uptime", "cpu_usage", "memory_usage", "disk_usage"):
+            table.setItemDelegateForColumn(column_index(key), TextDelegate(table))
         # Text cells show a copy box while hovered (CopyDelegate).
         table.setMouseTracking(True)
         table.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
@@ -1500,6 +1515,27 @@ class Dashboard(QWidget):
     def set_column_visible(self, index: int, visible: bool) -> None:
         self.window._table.setColumnHidden(index, not visible)
         self.fit_stretch_column()
+
+    def shown_columns(self) -> list:
+        """The grid's columns as it shows them, for Export: those shown, in
+        their order on screen, with the grid's titles and texts."""
+        header = self.window._table.horizontalHeader()
+        shown = []
+        for position in range(header.count()):
+            index = header.logicalIndex(position)
+            if header.isSectionHidden(index):
+                continue
+            column = replace(COLUMNS[index], title=grid_title(COLUMNS[index]))
+            if column.key == "last_status":
+                column = replace(column, text=lambda e: status_badge(e)[0])
+            elif column.key == "ip_address":  # not pinged yet: as it was added
+                column = replace(column, text=lambda e: e.ip_address or (
+                    "" if typed_name(e.host) else e.host))
+            elif column.key == "last_rtt":
+                column = replace(column, text=lambda e, ms=column.display:
+                                 f"{ms(e)} ms" if ms(e) else "")
+            shown.append(column)
+        return shown
 
     def fit_stretch_column(self) -> None:
         """Widen Hostname to fill whatever the other visible columns leave,

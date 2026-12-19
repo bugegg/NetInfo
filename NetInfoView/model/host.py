@@ -58,6 +58,12 @@ class HostEntry:
     mtu: int | None = None
     #: True when Check MTU ran but the host didn't answer at all.
     mtu_no_reply: bool = False
+    #: Percent in use over SNMP (ping/usage.py), None when it isn't known.
+    cpu_usage: float | None = None
+    memory_usage: float | None = None
+    disk_usage: float | None = None
+    #: Seconds since the device started, as last read over SNMP.
+    uptime: float | None = None
 
     succeed_count: int = 0
     failed_count: int = 0

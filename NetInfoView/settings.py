@@ -88,7 +88,6 @@ class Settings:
 
     # -- grid ----------------------------------------------------------------
     display_mode: DisplayMode = DisplayMode.ALL
-    hide_disabled: bool = False
     mark_odd_even_rows: bool = True
     dark_background: bool = False
     always_on_top: bool = False

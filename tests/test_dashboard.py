@@ -362,7 +362,8 @@ def test_default_column_order(window):
     titles = [window._proxy.headerData(i, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole)
               for i in shown]
     assert titles == ['Status', 'IP address', 'Hostname', 'DNS Name', 'MAC address', 'Vendor',
-                      'Serial', 'Model', 'MTU', 'Total', 'Succeed', 'Failed', 'Latency', 'Last Failed On']
+                      'Serial', 'Model', 'MTU', 'Total', 'Succeed', 'Failed', 'Latency', 'Last Failed On',
+                      'Uptime', 'CPU', 'Memory', 'Disk']
 
 
 def test_sidebar_footer_shows_live_computer_name_and_ip(window, monkeypatch):

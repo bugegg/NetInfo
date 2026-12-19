@@ -35,6 +35,25 @@ def format_ms(value: float | None) -> str:
     return "" if value is None else str(int(round(value)))
 
 
+def format_uptime(seconds: float | None) -> str:
+    """As a Cisco switch's `show version` says it: "1 year, 7 weeks, 2 days,
+    5 hours, 12 minutes", without the units there are none of."""
+    if seconds is None:
+        return ""
+    left = int(seconds) // 60
+    parts = []
+    for unit, minutes in (("year", 525600), ("week", 10080), ("day", 1440), ("hour", 60),
+                          ("minute", 1)):
+        count, left = divmod(left, minutes)
+        if count:
+            parts.append(f"{count} {unit}{'s' if count != 1 else ''}")
+    return ", ".join(parts) or "0 minutes"
+
+
+def format_percent(value: float | None) -> str:
+    return "" if value is None else f"{value:.0f}%"
+
+
 @lru_cache(maxsize=1 << 16)
 def ip_aware_key(text: str) -> tuple:
     """Sort key that orders dotted-quad IPv4 text numerically (octet by
@@ -114,6 +133,14 @@ COLUMNS: tuple[Column, ...] = (
     Column("device_type", "Device Type (Guess)", 220, False, lambda e: e.device_type_guess),
     Column("mtu", "MTU", 60, True, lambda e: e.mtu,
            lambda e: "No reply" if e.mtu_no_reply else format_mtu(e.mtu)),
+    Column("uptime", "Uptime", 90, True, lambda e: e.uptime,
+           lambda e: format_uptime(e.uptime)),
+    Column("cpu_usage", "CPU Usage", 80, True, lambda e: e.cpu_usage,
+           lambda e: format_percent(e.cpu_usage)),
+    Column("memory_usage", "Memory Usage", 100, True, lambda e: e.memory_usage,
+           lambda e: format_percent(e.memory_usage)),
+    Column("disk_usage", "Disk Usage", 85, True, lambda e: e.disk_usage,
+           lambda e: format_percent(e.disk_usage)),
     Column("succeed_count", "Succeed Count", 95, True, lambda e: e.succeed_count),
     Column("failed_count", "Failed Count", 85, True, lambda e: e.failed_count),
     Column("consecutive_failed", "Consecutive Failed", 120, True,

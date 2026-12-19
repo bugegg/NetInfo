@@ -231,6 +231,8 @@ optional sort-key override.
 | open_ports | Open Ports | comma-joined |
 | device_type | Device Type (Guess) | |
 | mtu | MTU | path MTU from Check MTU ("≥8212" at the measurable cap); "No reply" if the host didn't answer |
+| uptime | Uptime | as Cisco's `show version` says it (`1 year, 7 weeks, 2 days, 5 hours, 12 minutes`), over SNMP: the longest of sysUpTime, hrSystemUptime and snmpEngineTime; read with the disk usage |
+| cpu_usage, memory_usage, disk_usage | CPU Usage, Memory Usage, Disk Usage | whole percent over SNMP (`ping/usage.py`), CPU and memory read every second and the disk every 60 s while pinging, from hosts that answer SNMP; blank when the device doesn't say or is down. Disk is the fullest one |
 | succeed_count, failed_count | Succeed Count, Failed Count | |
 | consecutive_failed, max_consecutive_failed | Consecutive Failed, Max. Consecutive Failed | |
 | max_consecutive_failed_time | Max. Consecutive Failed Time | `H:MM:SS` |
@@ -265,7 +267,6 @@ optional sort-key override.
 
 **Filter** (`HostFilterProxy`):
 
-- Hide Disabled removes disabled rows.
 - Display mode `succeeded` or `failed` shows only rows whose last status matches.
   Rows that have never been pinged are hidden in both modes.
 - When a filtered display mode is active, the filter is re-run after every batch
@@ -668,7 +669,7 @@ There is no menu bar; everything else is in this menu.
 - Load Host List (⌘O — replaces the list and clears history) · Save Host List
   (⌘S) · Save Results (⌘⇧S)
 - Show All Hosts / Show Only Succeeded / Show Only Failed (pick one)
-- Hide Disabled Items · Mark Odd/Even Rows · Black Background · Always On Top
+- Mark Odd/Even Rows · Black Background · Always On Top
 - Auto Size Columns (Ctrl+Plus) · Choose Font
 - Lower Pane ▸ Show Lower Pane · Auto Scroll Lower Pane · Record Every Ping /
   Status Changes Only / Failed Pings Only · Clear Lower Pane
@@ -699,6 +700,11 @@ and sends the new options to a running engine without restarting it.
 
 ## 10. Export (`fileio/export.py`)
 
+The *Export* button asks where to save (Downloads by default), then
+saves every host as CSV, with the columns the grid shows (same order, titles
+and texts), in its sort order, whatever is selected or filtered out, then shows the file in Finder
+(Explorer).
+
 *Save Results* writes the selected rows, or every visible row if nothing is
 selected, with all columns, as UTF-8:
 
@@ -721,7 +727,7 @@ HTML and XML values are escaped. HTML output ends with a line
 - Loaded at startup. Values that fail type conversion fall back to their
   defaults, and the result is clamped by `sanitised()`.
 - Saved **only when the window closes**.
-- Persisted fields: all Options-dialog values, display mode, hide disabled,
+- Persisted fields: all Options-dialog values, display mode,
   odd/even rows, black background, always on top, font family and size, history
   mode, auto-scroll, show lower pane.
 

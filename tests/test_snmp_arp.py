@@ -155,8 +155,10 @@ def test_sweep_fills_macs_the_local_arp_table_lacks(monkeypatch):
 
 def test_guess_gateways_per_network():
     assert snmp_arp.guess_gateways(["192.168.104.11", "192.168.104.12", "10.0.5.254"]) == [
-        "192.168.104.254", "192.168.104.1", "10.0.5.1",
+        "192.168.104.254", "192.168.104.1", "10.0.5.254", "10.0.5.1",
     ]
+    # The gateway the only one missing: it knows its own MAC.
+    assert "10.0.5.254" in snmp_arp.guess_gateways(["10.0.5.254"])
     assert snmp_arp.guess_gateways(["fe80::1", "bogus"]) == []
 
 

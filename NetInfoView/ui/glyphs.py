@@ -112,8 +112,10 @@ _PATHS = {
     "play": '<path d="M6 3l14 9-14 9z" fill="{c}"/>',
     "stop": '<rect x="5" y="5" width="14" height="14" rx="2" fill="{c}"/>',
     "export": '<path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M16 6l-4-4-4 4M12 2v13"/>',
+    # In a tile: traffic crossing (a switch), a shield (a firewall).
+    "swap": '<path d="M4 9h15l-4-4M20 15H5l4 4"/>',
+    "shield": '<path d="M12 3l7.5 3v5.5c0 4.7-3.2 8.3-7.5 9.5-4.3-1.2-7.5-4.8-7.5-9.5V6z"/>',
     "search": '<circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35"/>',
-    "filter": '<path d="M22 3H2l8 9.46V19l4 2v-8.54z"/>',
     "sidebar": '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>',
     "chevronup": '<path d="m6 15 6-6 6 6"/>',
     "columns": '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18M15 3v18"/>',

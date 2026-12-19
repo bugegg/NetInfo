@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import itertools
+import subprocess
 import weakref
 import re
 import time
 from dataclasses import fields, replace
+from pathlib import Path
 
-from PyQt6.QtCore import QCoreApplication, QEvent, QObject, Qt, QTimer, QUrl
+from PyQt6.QtCore import QCoreApplication, QEvent, QObject, QStandardPaths, Qt, QTimer, QUrl
 from PyQt6.QtGui import (
     QAction,
     QActionGroup,
@@ -49,6 +51,7 @@ from ..ping import mtu, port_scan, snmp, snmp_arp, vendor_update
 from ..ping.device_info import DeviceInfoJob
 from ..ping.engine import EngineOptions
 from ..ping.icmp import _IP_DONTFRAG
+from ..ping.usage import Usage
 from ..ping.network_interfaces import list_interfaces as list_network_interfaces
 from ..settings import DisplayMode, HistoryMode, Settings
 from . import fonts
@@ -74,6 +77,7 @@ from .tracepath_window import TracepathThread, TracepathWindow
 from .ping_graph import PingGraphWindow
 from . import terminal
 from .updates_dialog import UpdatesDialog
+from .usage_thread import UsageThread
 from .vendor_update_thread import VendorUpdateThread
 
 #: How often a host with unresolved MAC/hostname/vendor is tried again. This
@@ -87,12 +91,25 @@ DEVICE_INFO_SOON_MS = 1000
 #: still won't resolve is left alone for the rest of the session.
 DEVICE_INFO_MAX_RETRIES = 5
 DEVICE_INFO_MAX_ATTEMPTS = DEVICE_INFO_MAX_RETRIES + 1
+#: CPU and memory usage are read this often from each host that answers SNMP,
+#: the disk and uptime (they change slowly) only this often.
+USAGE_REFRESH_MS = 1000
+DISK_REFRESH_SECONDS = 60
 #: Wait this long after launch before the automatic update check, so it
 #: never competes with the window opening and the first pings.
 UPDATE_CHECK_DELAY_MS = 3000
 #: The monthly MAC vendor database check waits longer still: it's the least
 #: urgent thing at launch.
 VENDOR_CHECK_DELAY_MS = 15000
+
+
+def show_in_folder(path: Path) -> None:
+    """Open the folder `path` is in, with it selected (Finder, Explorer)."""
+    command = f'explorer /select,"{path}"' if IS_WINDOWS else ["/usr/bin/open", "-R", str(path)]
+    try:
+        subprocess.Popen(command)
+    except OSError:
+        pass  # it's saved all the same
 
 
 class MainWindow(QMainWindow):
@@ -134,6 +151,14 @@ class MainWindow(QMainWindow):
         #: Hosts the automatic MTU check has already tried, so each is
         #: checked once (Check MTU in the menu re-checks on demand).
         self._mtu_tried: set[int] = set()
+        #: Rounds still running, each with the hosts it has yet to hear from:
+        #: a slow one holds up only itself.
+        self._usage_threads: dict[UsageThread, set[int]] = {}
+        #: When each host's disk usage and uptime were last asked for (time.monotonic).
+        self._disk_asked: dict[int, float] = {}
+        #: The community each host answered to, so the others aren't sent to
+        #: it every time (each may be logged there as a failed login).
+        self._usage_community: dict[int, str] = {}
         self._lldp_cdp_window: LldpCdpWindow | None = None
         #: Attempts made so far per host key, capped at DEVICE_INFO_MAX_ATTEMPTS.
         self._device_info_attempts: dict[int, int] = {}
@@ -148,7 +173,6 @@ class MainWindow(QMainWindow):
         self._proxy = HostFilterProxy()
         self._proxy.setSourceModel(self._model)
         self._proxy.set_display_mode(settings.display_mode)
-        self._proxy.set_hide_disabled(settings.hide_disabled)
 
         self._history = HistoryModel(settings.max_accumulated_pings)
         self._history.mode = settings.history_mode
@@ -182,6 +206,9 @@ class MainWindow(QMainWindow):
         self._device_info_timer.timeout.connect(self._refresh_device_info)
         self._device_info_timer.timeout.connect(self._auto_check_mtu)
         self._device_info_timer.start(DEVICE_INFO_REFRESH_MS)
+        self._usage_timer = QTimer(self)
+        self._usage_timer.timeout.connect(self._refresh_usage)
+        self._usage_timer.start(USAGE_REFRESH_MS)
         #: Fires DEVICE_INFO_SOON_MS after a host first answers.
         self._device_info_soon = QTimer(self)
         self._device_info_soon.setSingleShot(True)
@@ -478,9 +505,6 @@ class MainWindow(QMainWindow):
         )
         self.action_odd_even = self._checkable(
             "&Mark Odd/Even Rows", self.settings.mark_odd_even_rows, self._toggle_odd_even
-        )
-        self.action_hide_disabled = self._checkable(
-            "&Hide Disabled Items", self.settings.hide_disabled, self._toggle_hide_disabled
         )
         self.action_show_history = self._checkable(
             "Show &Lower Pane", self.settings.show_history_pane, self._toggle_history_pane
@@ -784,21 +808,28 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Saved {len(entries)} item(s) to {path}", 5000)
 
     def export_csv(self) -> None:
-        """The Export button: save the selected rows (or every visible row)
-        as a CSV file."""
-        name = time.strftime("NetInfoView-%Y%m%d-%H%M.csv")
-        path, _ = QFileDialog.getSaveFileName(self, "Export CSV", name, "CSV file (*.csv)")
-        if not path:
+        """The Export button: save every host as a CSV file, whatever
+        is selected, searched for or filtered out, with the grid's columns
+        as it shows them. Asks where first, offering Downloads."""
+        folder = Path(QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DownloadLocation))
+        name = time.strftime("NetInfoView-%Y%m%d-%H%M%S.csv")
+        chosen, _ = QFileDialog.getSaveFileName(
+            self, "Export CSV", str(folder / name), "CSV file (*.csv)")
+        if not chosen:
             return
-        if not path.lower().endswith(".csv"):
-            path += ".csv"
-        entries = self._selected_entries() or self._visible_entries()
+        path = Path(chosen if chosen.lower().endswith(".csv") else chosen + ".csv")
+        entries = self._all_entries()
         try:
-            export.save(path, entries, export.ExportFormat.CSV)
+            export.save(str(path), entries, export.ExportFormat.CSV,
+                        self._dashboard.shown_columns())
         except OSError as exc:
             QMessageBox.warning(self, "Export CSV", f"Could not write the file:\n{exc}")
             return
-        self.statusBar().showMessage(f"Exported {len(entries)} item(s) to {path}", 5000)
+        # The status bar's own text is rewritten by every batch of pings, so
+        # the button says it's done, and the file is shown in its folder.
+        self._dashboard.show_exported()
+        show_in_folder(path)
 
     # -- selection helpers -------------------------------------------------
 
@@ -824,6 +855,14 @@ class MainWindow(QMainWindow):
             if entry is not None:
                 entries.append(entry)
         return entries
+
+    def _all_entries(self) -> list[HostEntry]:
+        """Every host, in the grid's sort order."""
+        everything = HostFilterProxy()
+        everything.setSourceModel(self._model)
+        everything.sort(self._proxy.sortColumn(), self._proxy.sortOrder())
+        return [self._model.entries()[everything.mapToSource(everything.index(row, 0)).row()]
+                for row in range(everything.rowCount())]
 
     def remove_selected(self) -> None:
         rows = self._selected_rows()
@@ -950,6 +989,8 @@ class MainWindow(QMainWindow):
         self._device_info_attempts.clear()
         self._answered_keys.clear()
         self._mtu_tried.clear()
+        self._disk_asked.clear()
+        self._usage_community.clear()
 
     def set_selected_enabled(self, enabled: bool) -> None:
         for entry in self._selected_entries():
@@ -1354,6 +1395,64 @@ class MainWindow(QMainWindow):
             thread.wait()
         self.statusBar().showMessage("MTU check finished", 5000)
 
+    def _refresh_usage(self) -> None:
+        """Read the CPU and memory usage (the disk's and the uptime too, when due) of every
+        host not still being read, while pinging. Only those that answered SNMP when their serial was
+        looked up: the rest aren't asked over and over for nothing."""
+        for entry in self._model.entries():
+            if entry.last_status is not None and not entry.is_up:
+                self._set_usage(entry, Usage())  # down: what it said is old
+                self._disk_asked.pop(entry.key, None)
+        if self._engine is None:
+            return
+        now = time.monotonic()
+        busy = set().union(*self._usage_threads.values())
+        communities = [c.decode() for c in snmp.communities()]
+        targets = []
+        for e in self._model.entries():
+            if not (e.enabled and e.ip_address and e.is_up and e.serial_looked_up) or e.key in busy:
+                continue
+            disk = now - self._disk_asked.get(e.key, float("-inf")) >= DISK_REFRESH_SECONDS
+            if disk:
+                self._disk_asked[e.key] = now
+            known = self._usage_community.get(e.key)
+            targets.append((e.key, e.ip_address, [known] if known else communities, disk))
+        if not targets:
+            return
+        thread = UsageThread(targets)
+        disks = {key for key, _, _, disk in targets if disk}
+        thread.result_ready.connect(
+            lambda key, usage: self._on_usage_result(thread, key, usage, key in disks))
+        thread.finished.connect(lambda: self._on_usage_finished(thread))
+        self._usage_threads[thread] = {key for key, *_ in targets}
+        thread.start()
+
+    def _set_usage(self, entry: HostEntry, usage: Usage) -> None:
+        new = (usage.cpu, usage.memory, usage.disk, usage.uptime)
+        if new != (entry.cpu_usage, entry.memory_usage, entry.disk_usage, entry.uptime):
+            entry.cpu_usage, entry.memory_usage, entry.disk_usage, entry.uptime = new
+            self._model.refresh_row_for_key(entry.key)
+
+    def _on_usage_result(self, thread: UsageThread, key: int, usage: Usage | None,
+                         disk: bool) -> None:
+        self._usage_threads.get(thread, set()).discard(key)
+        entry = self._model.entry_for_key(key)
+        if entry is None:  # removed meanwhile
+            return
+        if usage is None:
+            self._disk_asked.pop(key, None)
+            if self._usage_community.pop(key, None) is None:
+                self._set_usage(entry, Usage())
+            return  # one answer missed: every community again next time
+        self._usage_community[key] = usage.community
+        if not disk:
+            usage.disk, usage.uptime = entry.disk_usage, entry.uptime
+        self._set_usage(entry, usage)
+
+    def _on_usage_finished(self, thread: UsageThread) -> None:
+        self._usage_threads.pop(thread, None)
+        thread.wait()
+
     def _describe_host(self, key: int) -> tuple[str, str] | None:
         entry = self._model.entry_for_key(key)
         return None if entry is None else (entry.display_name, entry.ip_address)
@@ -1652,11 +1751,6 @@ class MainWindow(QMainWindow):
     def _set_history_mode(self, mode: HistoryMode) -> None:
         self.settings.history_mode = mode
         self._history.mode = mode
-
-    def _toggle_hide_disabled(self, checked: bool) -> None:
-        self.settings.hide_disabled = checked
-        self._proxy.set_hide_disabled(checked)
-        self._update_status_bar()
 
     def _toggle_history_pane(self, checked: bool) -> None:
         self.settings.show_history_pane = checked
@@ -2014,6 +2108,11 @@ class MainWindow(QMainWindow):
             self._device_info_thread.wait(3000)
         if self._mtu_thread is not None:
             self._mtu_thread.wait(3000)
+        self._usage_timer.stop()
+        for thread in list(self._usage_threads):
+            thread.stop()
+        for thread in list(self._usage_threads):
+            thread.wait(5000)
         for window in self.findChildren(TracepathWindow):
             window.close()
         for window in self.findChildren(NetPathWindow):
