@@ -14,7 +14,7 @@ import ipaddress
 from collections.abc import Callable
 
 from PyQt6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QPainter, QPen, QPixmap
+from PyQt6.QtGui import QColor, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -31,6 +31,7 @@ from PyQt6.QtWidgets import (
 
 from . import glyphs
 from .panel_theme import logo_tile, palette
+from .switch_panel_widgets import CommunityField
 from .switch_panel_window import KINDS, STATE_COLORS, SwitchPanelThread, neighbor_kind, parse_hosts
 from .threads import retire, track
 from .topology_list import DeviceList
@@ -46,7 +47,7 @@ from .topology_view import (
     short_name,
 )
 from .topology_widgets import LimitBox, NeighborList, Pill, Toggle, boxed, field
-from ..ping import snmp, switch_ports
+from ..ping import switch_ports
 from ..ping.switch_ports import STATE_LABELS, PortInfo, SwitchInfo
 
 
@@ -217,18 +218,13 @@ class TopologyWindow(QWidget):
         self.host.setToolTip("The switches to start from, separated by commas or spaces;\n"
                              "the switches they're linked to are found from them")
         self.host.returnPressed.connect(self.start)
-        self.community = QLineEdit(", ".join(self._communities))
-        self.community.setObjectName("field")
-        self.community.setPlaceholderText("public, s3cret")
-        self.community.setEchoMode(QLineEdit.EchoMode.Password)
-        self.community.setToolTip("SNMP read communities (v2c/v1), comma-separated")
-        self.community.returnPressed.connect(self.start)
+        self.community = CommunityField(self._communities)
+        self.community.edit.setToolTip(
+            "SNMP read communities (v2c/v1): a comma or Enter adds the one typed")
+        self.community.edit.returnPressed.connect(self.start)
         #: Edited by the user since the last Discover.
         self._community_changed = False
-        self.community.textEdited.connect(lambda: setattr(self, "_community_changed", True))
-        self.reveal = QAction(self.community)
-        self.reveal.triggered.connect(self._toggle_reveal)
-        self.community.addAction(self.reveal, QLineEdit.ActionPosition.TrailingPosition)
+        self.community.edited.connect(lambda: setattr(self, "_community_changed", True))
         self.follow = Toggle("Follow neighbor switches")
         self.follow.setChecked(True)
         self.follow.setToolTip("Read each switch the ones read hear over LLDP / CDP too, "
@@ -498,7 +494,7 @@ class TopologyWindow(QWidget):
         self.save_button.setIcon(glyphs.icon("save", c["ink"], 14, 5))
         self.auto_button.setIcon(glyphs.icon("refresh", c["ink"], 14, 5))
         self.close_side.setIcon(glyphs.icon("close", c["muted"], 16))
-        self._toggle_reveal(reveal=self.community.echoMode() == QLineEdit.EchoMode.Normal)
+        self.community.set_colors(c)
         for spinner in (self.spinner, self.searching_spinner):
             spinner.track = QColor(c["border"])
             spinner.update()
@@ -542,11 +538,18 @@ class TopologyWindow(QWidget):
             QTreeWidget#deviceTree {{ background: {c['surface']}; border: none; outline: none; }}
             QTreeWidget#deviceTree::item, QTreeWidget#deviceTree::branch {{
                 background: transparent; border: none; }}
-            QLineEdit#field, QLineEdit#search, QComboBox {{ padding: 0 10px;
+            QLineEdit#field, QLineEdit#search, QFrame#chipField, QComboBox {{ padding: 0 10px;
                 border: 1px solid {c['field']}; border-radius: 8px; background: {c['surface']};
                 color: {c['ink']}; font-size: 13px; }}
             QLineEdit#search {{ min-height: 30px; padding: 0 6px; background: {c['canvas']};
                 border-color: {c['border']}; }}
+            QFrame#chipField {{ padding: 0; }}
+            QLineEdit#chipEdit {{ background: transparent; border: none; padding: 0;
+                color: {c['ink']}; font-size: 13px; }}
+            QToolButton#hostChip {{ background: {c['fill']}; color: {c['accent']}; border: none;
+                border-radius: 6px; padding: 4px 8px; font-size: 12px; font-weight: 600;
+                font-family: 'JetBrains Mono', Menlo, monospace; }}
+            QToolButton#hostChip:hover {{ background: {c['select']}; }}
             QLineEdit#field:focus, QLineEdit#search:focus, QComboBox:focus {{
                 border: 1px solid {c['accent']}; }}
             QComboBox::drop-down {{ border: none; width: 28px; }}
@@ -586,14 +589,6 @@ class TopologyWindow(QWidget):
             QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
         """)
         self._place_overlays()
-
-    def _toggle_reveal(self, checked: bool = False, reveal: bool | None = None) -> None:
-        if reveal is None:
-            reveal = self.community.echoMode() == QLineEdit.EchoMode.Password
-        self.community.setEchoMode(QLineEdit.EchoMode.Normal if reveal
-                                   else QLineEdit.EchoMode.Password)
-        colors = getattr(self, "_colors", palette(False))
-        self.reveal.setIcon(glyphs.icon("eyeoff" if reveal else "eye", colors["muted"], 16))
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self.scroll.viewport() and event.type() == QEvent.Type.Resize:
@@ -715,7 +710,8 @@ class TopologyWindow(QWidget):
             except ValueError:
                 self.status.say(f"✗ \"{ip}\" is not an IPv4 address.", "error")
                 return
-        communities = snmp.parse_communities(self.community.text())
+        self.community.commit()
+        communities = list(self.community.names)
         if not communities:
             self.status.say("✗ Type an SNMP community.", "error")
             return

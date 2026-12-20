@@ -48,7 +48,7 @@ from PyQt6.QtWidgets import (
 from . import fonts, glyphs
 from .panel_theme import logo_tile, palette
 from .switch_panel_widgets import (
-    ChipField, FloatingCard, PortChip, Tab, TagDelegate, WrapText, square,
+    ChipField, CommunityField, FloatingCard, PortChip, Tab, TagDelegate, WrapText, square,
 )
 from .topology_widgets import Pill, field
 from ..ping import snmp, switch_ports
@@ -982,6 +982,8 @@ class SwitchSection(QWidget):
         self.info: SwitchInfo | None = None
         #: Why the last read failed; "" when it didn't.
         self.error = ""
+        #: Being read because the user ran a scan, not by the minute's re-read.
+        self.scanning = False
         self.thread: SwitchPanelThread | None = None
         self.poll_thread: StatusPollThread | None = None
         self.last_full = 0.0
@@ -1177,21 +1179,14 @@ class SwitchPanelWindow(QWidget):
                              "(several at once: separated by commas or spaces);\n"
                              "Run scan with the field empty reads them all again")
         self.host.returnPressed.connect(self.start)
-        self.community = QLineEdit(", ".join(self._communities))
+        self.community = CommunityField(self._communities)
         #: Typed in since the last scan: the next one starts with it.
         self._community_changed = False
-        self.community.textEdited.connect(lambda: setattr(self, "_community_changed", True))
-        self.community.setObjectName("field")
-        self.community.setPlaceholderText("public, s3cret")
-        self.community.setEchoMode(QLineEdit.EchoMode.Password)
-        self.community.setToolTip(
-            "SNMP read communities (v2c/v1), comma-separated; each is tried at once\n"
-            "and the first that answers is used")
-        self.community.returnPressed.connect(self.start)
-        self.reveal = QAction(self.community)
-        self.reveal.setToolTip("Show or hide the community")
-        self.reveal.triggered.connect(self._toggle_reveal)
-        self.community.addAction(self.reveal, QLineEdit.ActionPosition.TrailingPosition)
+        self.community.edited.connect(lambda: setattr(self, "_community_changed", True))
+        self.community.edit.setToolTip(
+            "SNMP read communities (v2c/v1): a comma or Enter adds the one typed.\n"
+            "Each is tried at once and the first that answers is used")
+        self.community.edit.returnPressed.connect(self.start)
         self.button = QToolButton()
         self.button.setText("Run scan")
         self.button.setObjectName("runButton")
@@ -1594,7 +1589,7 @@ class SwitchPanelWindow(QWidget):
         self._protocol_tag.colors = c
         for tab in self.tabs:
             tab.accent = c["accent"]
-        self._toggle_reveal(reveal=self.community.echoMode() == QLineEdit.EchoMode.Normal)
+        self.community.set_colors(c)
         good = "#34d399" if dark else "#15803d"
         self.setStyleSheet(f"""
             QWidget#switchWindow {{ background: {c['bg']}; }}
@@ -1630,14 +1625,14 @@ class SwitchPanelWindow(QWidget):
                 border-radius: 10px; }}
             QFrame#tile {{ background: {c['canvas']}; border: none; border-radius: 7px; }}
             QFrame#divider {{ background: {c['border']}; border: none; }}
-            QLineEdit#field, QLineEdit#search, QFrame#chipField {{ padding: 0 10px;
+            QLineEdit#search, QFrame#chipField {{ padding: 0 10px;
                 border: 1px solid {c['field']}; border-radius: 8px; background: {c['surface']};
                 color: {c['ink']}; font-size: 13px; }}
             QFrame#chipField {{ padding: 0; }}
             QLineEdit#search {{ padding: 0 6px; background: {c['canvas']};
                 border-color: {c['border']}; }}
             QLineEdit#chipEdit {{ background: transparent; border: none; padding: 0; }}
-            QLineEdit#field:focus, QLineEdit#search:focus {{ border: 1px solid {c['accent']}; }}
+            QLineEdit#search:focus {{ border: 1px solid {c['accent']}; }}
             QToolButton#hostChip {{ background: {c['fill']}; color: {c['accent']}; border: none;
                 border-radius: 6px; padding: 4px 8px; font-size: 12px; font-weight: 600;
                 font-family: 'JetBrains Mono', Menlo, monospace; }}
@@ -1681,14 +1676,6 @@ class SwitchPanelWindow(QWidget):
             if self.panel is not None and self.panel.current is not None:
                 self._shown = None  # the state's colours are the theme's
                 self._show_port(self.panel.current)
-
-    def _toggle_reveal(self, checked: bool = False, reveal: bool | None = None) -> None:
-        if reveal is None:
-            reveal = self.community.echoMode() == QLineEdit.EchoMode.Password
-        self.community.setEchoMode(QLineEdit.EchoMode.Normal if reveal
-                                   else QLineEdit.EchoMode.Password)
-        colors = getattr(self, "_colors", palette(False))
-        self.reveal.setIcon(glyphs.icon("eyeoff" if reveal else "eye", colors["muted"], 16))
 
     # --- the port detail's card ---
 
@@ -1852,10 +1839,9 @@ class SwitchPanelWindow(QWidget):
 
     def _remember(self, ip: str, community: str) -> None:
         """Save the community `ip` answered to, and list it first in the field."""
-        names = snmp.parse_communities(self.community.text())
+        names = self.community.names
         if community in names and names[0] != community:
-            names.remove(community)
-            self.community.setText(", ".join([community] + names))
+            self.community.set_names([community] + [name for name in names if name != community])
         if self._settings is None or not hasattr(self._settings, "switch_communities"):
             return
         remembered = self._remembered()
@@ -1965,11 +1951,12 @@ class SwitchPanelWindow(QWidget):
             except ValueError:
                 self._complain(f"✗ \"{ip}\" is not an IPv4 address.")
                 return
-        communities = snmp.parse_communities(self.community.text())
+        self.community.commit()
+        communities = self.community.names
         if not communities:
             self._complain("✗ Type an SNMP community.")
             return
-        self._communities = communities
+        self._communities = list(communities)
         self.host.clear()  # ready for the next one
         changed, self._community_changed = self._community_changed, False
         if changed:
@@ -1980,6 +1967,8 @@ class SwitchPanelWindow(QWidget):
             if section is None:
                 section = added = self._add_section(ip)
             section.inventory_due = 0.0
+            section.error = ""  # the last scan's
+            section.scanning = True
             if changed:  # not with the old one, under way or not
                 self._stop_threads(section)
             if section.info is None:
@@ -2033,7 +2022,8 @@ class SwitchPanelWindow(QWidget):
                              f"{len(info.mac_table)} MACs learned")
             elif section.thread is not None:
                 lines.append(f"Reading the ports of {section.ip} over SNMP…")
-                notes.append((lines[-1], "busy"))
+            if section.thread is not None and not section.error and (section.scanning or section.info is None):
+                notes.append((f"Reading the ports of {section.ip} over SNMP…", "busy"))
         self.status.setText(lines[0] if len(lines) == 1 else f"{len(lines)} switches" if lines else "")
         self.status.setToolTip("\n".join(lines))
         if notes:
@@ -2066,6 +2056,7 @@ class SwitchPanelWindow(QWidget):
     def _show_info(self, info: SwitchInfo) -> None:
         section = self.sections.get(info.ip) or self._add_section(info.ip)
         section.thread = None
+        section.scanning = False
         self._update_busy()
         if info.error and not info.ports:
             section.error = info.error

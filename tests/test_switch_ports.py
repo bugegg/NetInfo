@@ -446,15 +446,28 @@ def test_device_kind(alias, neighbor, vendor, state, kind):
     assert device_kind(port, lambda mac: vendor) == kind
 
 
-def test_community_is_hidden_until_revealed(qapp):
-    from PyQt6.QtWidgets import QLineEdit
+def test_each_community_is_a_chip(qapp):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
     from NetInfoView.ui.switch_panel_window import SwitchPanelWindow
-    w = SwitchPanelWindow("10.0.0.1", ["s3cret"])
-    assert w.community.echoMode() == QLineEdit.EchoMode.Password
-    w.reveal.trigger()
-    assert w.community.echoMode() == QLineEdit.EchoMode.Normal
-    w.apply_theme()  # a theme switch keeps it shown
-    assert w.community.echoMode() == QLineEdit.EchoMode.Normal
+    w = SwitchPanelWindow("", ["s3cret", "public"])
+    field = w.community
+
+    def chips():
+        return [chip.text() for chip in field._chips]
+    assert chips() == ["s3cret", "public"] and field.edit.text() == ""
+    QTest.keyClicks(field.edit, "hq_ro,public,bran")  # a comma makes one; no repeats
+    assert chips() == ["s3cret", "public", "hq_ro"] and field.edit.text() == "bran"
+    assert field.text() == "s3cret, public, hq_ro, bran" and w._community_changed
+    w._remember("10.0.0.1", "public")  # it answered: first, what's being typed left alone
+    assert chips() == ["public", "s3cret", "hq_ro"] and field.edit.text() == "bran"
+    field.commit()
+    assert field.names == ["public", "s3cret", "hq_ro", "bran"] and field.more.text() == "+1"
+    w._community_changed = False
+    field._chips[1].click()  # its ×
+    assert chips() == ["public", "hq_ro", "bran"] and w._community_changed
+    QTest.keyClick(field.edit, Qt.Key.Key_Backspace)
+    assert chips() == ["public", "hq_ro"]
     w.close()
 
 
@@ -1549,9 +1562,26 @@ def test_a_new_community_and_run_scan_update_the_switch(qapp, monkeypatch):
     w.start()  # nothing new typed: the one it answered to
     assert asked[-1] == ("10.0.0.1", ["public"])
 
+    # The notice follows the scan, not the error of the one before.
+    assert "Reading the ports of 10.0.0.1" in w.notice.text() and "No SNMP answer" not in w.status.text()
+    w.show_info(sp.SwitchInfo(ip="10.0.0.1", error="No SNMP answer"))
+    assert "No SNMP answer" in w.notice.text() and not w.notice.isHidden()
+    w.start()
+    assert "Reading the ports of 10.0.0.1" in w.notice.text()
+    w.show_info(_switch(FORTY_EIGHT, ip="10.0.0.1"))
+    assert w.notice.isHidden()
+    w.start()  # one already shown says so too ...
+    assert "Reading the ports of 10.0.0.1" in w.notice.text() and not w.notice.isHidden()
+    w.show_info(_switch(FORTY_EIGHT, ip="10.0.0.1"))
+    w._read(section)  # ... but not for the minute's re-read
+    w._update_status()
+    assert w.notice.isHidden()
+    section.info = None
+    del asked[2:]
+
     # A new one typed: used first, even with the old read still under way.
-    w.community.selectAll()
-    QTest.keyClicks(w.community, "s3cret")
+    w.community._chips[0].click()
+    QTest.keyClicks(w.community.edit, "s3cret")
     w.start()
     assert len(asked) == 3 and asked[-1] == ("10.0.0.1", ["s3cret", "public"])
     assert "reading" in section.subtitle.text()

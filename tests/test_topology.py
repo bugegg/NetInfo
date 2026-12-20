@@ -1066,8 +1066,8 @@ def test_a_community_typed_and_used_goes_to_settings(window, monkeypatch, opener
     w.host.setText("127.0.0.1")
     w.start()
     assert saved == []  # used as it came from Settings: nothing to save
-    w.community.selectAll()
-    QTest.keyClicks(w.community, "public,new")
+    w.community.setText("")
+    QTest.keyClicks(w.community.edit, "public,new")
     assert saved == []  # not while typing
     w.host.setText("127.0.0.1")
     w.start()
@@ -1077,6 +1077,7 @@ def test_a_community_typed_and_used_goes_to_settings(window, monkeypatch, opener
     w.host.setText("127.0.0.1")
     w.start()
     assert len(saved) == 1
+    assert [chip.text() for chip in w.community._chips] == ["public", "new"]  # a chip each
     w.close()
     other.close()
 
