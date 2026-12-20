@@ -1181,6 +1181,7 @@ class MainWindow(QMainWindow):
             vendor_lookup=lambda mac: self._vendor_db.lookup(mac) or "",
             settings=self.settings,
         )
+        window.community_typed.connect(self._use_snmp_community)
         window.show()
         window.raise_()
         window.activateWindow()
@@ -1200,6 +1201,7 @@ class MainWindow(QMainWindow):
                 ", ".join(hosts), [c.decode() for c in snmp.communities()], self,
                 settings=self.settings, open_switch_panel=self._switch_panel_for,
             )
+            window.community_typed.connect(self._use_snmp_community)
         elif hosts:
             window.host.setText(", ".join(hosts))
         window.show()
@@ -1218,6 +1220,7 @@ class MainWindow(QMainWindow):
             vendor_lookup=lambda mac: self._vendor_db.lookup(mac) or "",
             settings=self.settings,
         )
+        window.community_typed.connect(self._use_snmp_community)
         window.show()
         window.raise_()
         window.activateWindow()
@@ -1292,6 +1295,8 @@ class MainWindow(QMainWindow):
         return window
 
     def _use_snmp_community(self, community: str) -> None:
+        """Make it the one in Settings: typed in a Switch Panel or Topology
+        window and used, or found good by Test SNMP."""
         self.settings.snmp_community = community
         self.settings.save()
         self._share_snmp_community()

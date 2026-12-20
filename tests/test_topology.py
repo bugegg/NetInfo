@@ -1046,6 +1046,42 @@ def test_options_apply_at_once_to_the_windows_open(window, monkeypatch):
     typed.close()
 
 
+@pytest.mark.parametrize("opener", ["topology", "switch_ports"])
+def test_a_community_typed_and_used_goes_to_settings(window, monkeypatch, opener):
+    from PyQt6.QtTest import QTest
+
+    from NetInfoView.ping import snmp
+    from NetInfoView.settings import Settings
+    from NetInfoView.ui import switch_panel_window as spw
+    from NetInfoView.ui import topology_window as tw
+
+    saved = []
+    monkeypatch.setattr(Settings, "save", lambda self: saved.append(self.snmp_community))
+    monkeypatch.setattr(snmp, "_communities", [b"old"])
+    monkeypatch.setattr(tw.TopologyWindow, "_pump", lambda self: None)
+    monkeypatch.setattr(spw.SwitchPanelWindow, "_read", lambda self, section, changed=False: None)
+    window.settings.snmp_community = "old"
+    other = window.switch_ports() if opener == "topology" else window.topology()
+    w = getattr(window, opener)()
+    w.host.setText("127.0.0.1")
+    w.start()
+    assert saved == []  # used as it came from Settings: nothing to save
+    w.community.setText("")
+    QTest.keyClicks(w.community.edit, "public,new")
+    assert saved == []  # not while typing
+    w.host.setText("127.0.0.1")
+    w.start()
+    assert saved == ["public, new"] == [window.settings.snmp_community]
+    assert snmp.communities() == [b"public", b"new"]
+    assert other.community.text() == "public, new"  # the windows open follow
+    w.host.setText("127.0.0.1")
+    w.start()
+    assert len(saved) == 1
+    assert [chip.text() for chip in w.community._chips] == ["public", "new"]  # a chip each
+    w.close()
+    other.close()
+
+
 def _star(*links):
     """Switches read, linked as given: ("CORE", "DIST"), ..."""
     names = list(dict.fromkeys(n for link in links for n in link))
