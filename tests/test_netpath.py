@@ -190,7 +190,7 @@ def test_window_shows_the_graph_history_and_details(qapp, monkeypatch):
     QApplication.processEvents()
     assert window._thread is None and window.button.isEnabled()
     assert len(window.sweeps) == 1
-    assert window.items["10.0.2.1"].title == "core.example"
+    assert (window.items["10.0.2.1"].title, window.items["10.0.2.1"].subtitle) == ("10.0.2.1", "core.example")
     assert window.names["10.0.0.1"] == ""  # looked up, nothing found
     assert window.history.healths == ["ok"] and window.health.text() == "●  Up"
     assert set(window.items) == set(window.graph.nodes)
@@ -201,7 +201,7 @@ def test_window_shows_the_graph_history_and_details(qapp, monkeypatch):
              if hasattr(window.details_grid.itemAt(i).widget(), "text")]
     assert "Splits to" in texts
     window._on_name("10.0.0.1", "gw.example")
-    assert window.items["10.0.0.1"].title == "gw.example"
+    assert (window.items["10.0.0.1"].title, window.items["10.0.0.1"].subtitle) == ("10.0.0.1", "gw.example")
     window.add_sweep(Sweep(1, 4, [[Answer("10.0.0.1", 1)]] * 4))
     assert window.history.healths == ["ok", "crit"] and window.shown == 1
     assert window.health.text() == "●  Critical"

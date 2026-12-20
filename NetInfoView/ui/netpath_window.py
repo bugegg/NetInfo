@@ -285,7 +285,8 @@ class NodeItem(QGraphicsObject):
         painter.setFont(font)
         painter.setPen(QColor(self.colors["muted"]))
         painter.drawText(QRectF(-half, top + 15, LABEL_WIDTH, 16), Qt.AlignmentFlag.AlignHCenter,
-                         self.subtitle)
+                         painter.fontMetrics().elidedText(
+                             self.subtitle, Qt.TextElideMode.ElideRight, LABEL_WIDTH - 4))
 
 
 class PathView(QGraphicsView):
@@ -880,10 +881,9 @@ class NetPathWindow(QWidget):
             node = graph.nodes.get(key)
             if node is None:  # a hop of another trace's route
                 past = everything.nodes[key]
-                name = self.names.get(past.address, "")
                 item = NodeItem(key, "router", self.colors["muted"], str(past.ttl),
-                                "No reply" if past.silent else name or past.address,
-                                past.address if name else "", self.colors, dashed=past.silent)
+                                "No reply" if past.silent else past.address,
+                                self.names.get(past.address, ""), self.colors, dashed=past.silent)
                 item.setOpacity(PAST_OPACITY)
             elif key == SOURCE:
                 name, address = self._source
@@ -907,9 +907,9 @@ class NetPathWindow(QWidget):
                                 "", self.colors, dashed=True)
             else:
                 ring = LEVEL_COLORS[self.node_condition(graph, key)[0]]
-                name = self.names.get(node.address, "")
-                item = NodeItem(key, "router", ring, str(node.ttl), name or node.address,
-                                node.address if name else "", self.colors)
+                # The address first, its name (or whose it is) under it.
+                item = NodeItem(key, "router", ring, str(node.ttl), node.address,
+                                self.names.get(node.address, ""), self.colors)
             item.setPos(positions[key])
             # Later, not in the item's own event handler: redrawing deletes
             # the item, and Qt would carry on with it once the handler returns.
@@ -1179,7 +1179,7 @@ class NetPathWindow(QWidget):
         for item in self.items.values():
             node = self.everything.nodes.get(item.key) if self.everything else None
             if node is not None and item.kind == "router" and self.names.get(node.address):
-                item.title, item.subtitle = self.names[node.address], node.address
+                item.subtitle = self.names[node.address]
                 item.update()
         self._show_details()
 
