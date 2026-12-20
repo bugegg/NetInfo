@@ -241,7 +241,9 @@ def test_window_draws_the_panel_and_shows_a_clicked_port(qapp, agent):
     rows = w.detail_rows()
     assert rows["Device"] == "ACC-PC-1 · 10.0.1.40"
     assert rows["VLAN"] == "30" and rows["Description"] == "ACC desk"
-    assert rows["Speed"] == "1 Gbps full duplex"
+    # In the tiles, so not among the fields too.
+    assert not {"Speed", "Errors (total)", "Broadcast", "Duplex"} & set(rows)
+    assert w.counts["Speed"].text() == "1 Gbps" and w.counts["Speed"].toolTip() == "Full duplex"
     assert w.port_title.text() == "Gi1/0/2"
     assert w.port_pill.text() == "Connected"
     assert w.panel.kinds == {49: "switch"}  # core-sw1 behind Te1/1/1
@@ -472,13 +474,33 @@ def test_panel_shrinks_a_48_port_switch_to_fit(qapp):
     view.set_available_width(800)
     assert natural > 800 >= view.sizeHint().width()
     assert view.box_w < view.BOX_W
-    view.set_available_width(1300)  # room again: they grow into it
-    assert view.sizeHint().width() == 1300 and view.BOX_W < view.box_w < view.MAX_W
-    assert max(r.right() for r, _ in view._rects) == pytest.approx(1300 - view.PAD, abs=1)
-    assert view.box_h / view.box_w == pytest.approx(view.BOX_H / view.BOX_W)
-    view.set_available_width(3000)  # up to a size: the dark block alone spans the rest
-    assert view.box_w == view.MAX_W
-    assert view.sizeHint().width() == 3000 and {p.width() for p in view._panels} == {3000}
+    view.set_available_width(1000)  # room again: they grow into it
+    assert view.sizeHint().width() == 1000 and view.BOX_W < view.box_w < view.MAX_W
+    assert max(r.right() for r, _ in view._rects) == pytest.approx(1000 - view.PAD, abs=1)
+    assert all(r.width() == r.height() for r, _ in view._rects)  # squares
+    view.set_available_width(4000)  # up to a size: the dark block ends where the ports do
+    assert view.box_w == view.MAX_W and view.sizeHint().width() < 4000
+    assert max(r.right() for r, _ in view._rects) == pytest.approx(view.width() - view.PAD, abs=1)
+
+
+@pytest.mark.parametrize("width", [1280, 1512])
+def test_a_24_port_stack_stays_compact_with_square_boxes(shown, width):
+    from PyQt6.QtCore import QPoint, Qt
+    from PyQt6.QtTest import QTest
+    names = [f"Twe{m}/0/{n}" for m in (1, 2) for n in range(1, 29)]
+    info = _switch(names, (1, 2, 20), model="C9500-24Y4C")
+    sp.split_uplinks_by_model(info.ports, info.model)
+    w = shown(info, width)
+    view = w.panel
+    assert view.box_w == view.MAX_W and view.width() < view.parent().width()
+    assert max(r.right() for r, _ in view._rects) == pytest.approx(view.width() - view.PAD, abs=1)
+    assert len({(r.width(), r.height()) for r, _ in view._rects}) == 1
+    assert all(r.width() == r.height() for r, _ in view._rects)
+    _click(w, w.info.ports[0])
+    assert not w.detail_box.isHidden()
+    viewport = w.active.scroll.viewport()  # a click beside the panel puts the detail away
+    QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=QPoint(viewport.width() - 5, 20))
+    assert w.detail_box.isHidden() and w.panel.current is w.info.ports[0]
 
 
 def test_last_change_is_unknown_once_uptime_has_wrapped():
@@ -496,7 +518,7 @@ def test_port_detail_is_a_field_to_a_row(qapp, agent):
     w.panel.select(next(p for p in w.info.ports if p.name == "Gi1/0/2"))
     positions = [w.details.getItemPosition(i)[:2] for i in range(w.details.count())]
     assert positions == [(row, 0) for row in range(w.details.count())]
-    assert list(w.detail_rows())[:3] == ["Speed", "Description", "VLAN"]
+    assert list(w.detail_rows())[:2] == ["Description", "VLAN"]
     w.close()
 
 
@@ -553,11 +575,11 @@ def test_a_broadcast_storm_turns_a_port_amber_for_a_while(qapp, agent, monkeypat
     poll(50)  # 10 a second: normal
     assert port.state == sp.CONNECTED
     w.panel.select(port)
-    assert w.detail_rows()["Broadcast"] == "10 packets/s in"
+    assert "Broadcast" not in w.detail_rows() and w.counts["Broadcast"].text() == "10 pkt/s"
     clock[0] += 5
     poll(50 + 5 * 3000)  # 3,000 a second: a storm
     assert port.state == sp.STORM and w.stats[sp.STORM].count.text() == "1"
-    assert w.detail_rows()["Broadcast"] == "3,000 packets/s in · storm"
+    assert w.detail_rows()["Broadcast"].startswith("storm") and w.counts["Broadcast"].text() == "3K pkt/s"
     assert "Broadcast storm: 3,000 broadcasts/s" in w._tooltip(port)
     w.show_info(_fetch(agent))  # the minute's re-read keeps it marked
     port = next(p for p in w.info.ports if p.if_index == 2)
@@ -667,12 +689,10 @@ def test_live_graph_follows_the_selected_port(qapp, agent, monkeypatch):
     clock = [100.0]
     monkeypatch.setattr(spw.time, "monotonic", lambda: clock[0])
     w = spw.SwitchPanelWindow("127.0.0.1")
-    assert w.graph_card.isHidden()  # nothing read yet
     w.show_info(_fetch(agent))
-    assert not w.graph_card.isHidden()  # from now on it stays, waiting for a port
     port = next(p for p in w.info.ports if p.name == "Gi1/0/2")
     w.panel.select(port)
-    assert not w.graph_card.isHidden() and w.graph_title.text() == "Live traffic — Gi1/0/2"
+    assert not w.detail_box.isHidden() and w.detail_box.isAncestorOf(w.chart)
     assert w._graph_timer.isActive() and w._graph_timer.interval() == spw.GRAPH_SECONDS * 1000
     w.add_graph_sample(2, (1000, 2000))
     clock[0] += 2
@@ -681,7 +701,11 @@ def test_live_graph_follows_the_selected_port(qapp, agent, monkeypatch):
     clock[0] += 2
     w.add_graph_sample(2, (1000 + 500_000, 2000))  # 4 s since the last change
     assert w.graph_in[-1] == (104.0, 1_000_000.0) and w.graph_out[-1] == (104.0, 0.0)
-    assert w.chart_in.points == list(w.graph_in)
+    assert w.chart.points == [list(w.graph_in), list(w.graph_out)]
+    assert w.traffic["In"].text() == sp.format_rate(1_000_000)  # the tiles say the same
+    w.sections["127.0.0.1"].rates[2] = (0.0, 0.0)  # whatever the slower poll made of it
+    w._show_port(w.panel.current)
+    assert w.traffic["In"].text() == sp.format_rate(1_000_000)
     clock[0] += spw.GRAPH_STALE_SECONDS
     w.add_graph_sample(2, (1000 + 500_000, 2000))  # really idle: now it's 0
     assert w.graph_in[-1][1] == 0.0
@@ -692,9 +716,35 @@ def test_live_graph_follows_the_selected_port(qapp, agent, monkeypatch):
     assert len(w.graph_in) == 2
     # ... another port starts afresh.
     w.panel.select(next(p for p in w.info.ports if p.name == "Gi1/0/3"))
-    assert list(w.graph_in) == [] and w.graph_title.text() == "Live traffic — Gi1/0/3"
+    assert list(w.graph_in) == []
     w.close()
     assert not w._graph_timer.isActive()
+
+
+def test_live_graph_is_smooth_when_the_switch_counts_in_steps(qapp, agent, monkeypatch):
+    """Steady 8 Mbit/s, seen through counters refreshed unevenly."""
+    from NetInfoView.ui import switch_panel_window as spw
+    monkeypatch.setattr(spw.SwitchPanelWindow, "_sample_graph", lambda self: None)
+    clock = [100.0]
+    monkeypatch.setattr(spw.time, "monotonic", lambda: clock[0])
+    w = spw.SwitchPanelWindow("127.0.0.1")
+    w.show_info(_fetch(agent))
+    w.panel.select(next(p for p in w.info.ports if p.name == "Gi1/0/2"))
+    steps = [0, 0, 6, 6.1, 6.2, 12, 12.1, 18, 18.1, 18.2, 24, 24.1, 30, 30.1, 30.2, 36]
+    for n, counted in enumerate(steps):  # seconds' worth of traffic counted so far
+        clock[0] = 100.0 + 2 * n
+        w.add_graph_sample(2, (int(counted * 1_000_000), 0))
+    settled = [rate for when, rate in w.graph_in if when >= 112]
+    assert settled and all(4e6 < rate < 13e6 for rate in settled)  # 0.4 to 24 unsmoothed
+    # The counters reset: no bogus point, then on from there.
+    count = len(w.graph_in)
+    clock[0] += 2
+    w.add_graph_sample(2, (0, 0))
+    assert len(w.graph_in) == count
+    clock[0] += 2
+    w.add_graph_sample(2, (2_000_000, 0))
+    assert w.graph_in[-1][1] == 8_000_000
+    w.close()
 
 
 def test_poll_counters_reads_one_port(agent):
@@ -705,6 +755,91 @@ def test_poll_counters_reads_one_port(agent):
     agent["mib"][sp.IF_OUT_OCTETS + (3,)] = _i(22, 0x41)
     assert sp.poll_counters("127.0.0.1", "s3cret", sp.VERSION_2C, 3, 0.3, agent["port"]) == (11, 22)
     assert sp.poll_counters("127.0.0.1", "s3cret", sp.VERSION_2C, 99, 0.3, agent["port"]) is None
+
+
+def test_config_and_traffic_fold(shown):
+    """Hidden at first; opened, they stay so for the next port."""
+    info = _switch(FORTY_EIGHT)
+    w = shown(info)
+    w.panel.select(info.ports[0])
+    shown.settle()
+    assert not w.config_text.isVisible() and not w.chart.isVisible() and _docked(w)
+    folded = w.detail_box.height()
+    for button, body, name in w.folds:
+        before = w.detail_box.height()
+        assert button.isVisible() and button.toolTip() == f"Show {name}"
+        button.click()
+        shown.settle()
+        assert body.isVisible() and button.toolTip() == f"Hide {name}"
+        assert w.detail_box.height() > before and _docked(w)
+    w.panel.select(info.ports[1])
+    shown.settle()
+    assert w.config_text.isVisible() and w.chart.isVisible()
+    for button, _, _ in w.folds:
+        button.click()
+    shown.settle()
+    assert w.detail_box.height() == folded and _docked(w)
+
+
+def test_the_counts_under_the_traffic(shown, monkeypatch):
+    from NetInfoView.ui import switch_panel_window as spw
+    from NetInfoView.ui.switch_panel_window import short_count
+    assert [short_count(n) for n in (0, 999, 1000, 12_390, 999_999, 4_500_000, 2 * 10**12)] == [
+        "0", "999", "1K", "12.3K", "999.9K", "4.5M", "2T"]
+    info = _switch(FORTY_EIGHT)
+    port = info.ports[0]
+    port.macs, port.speed_mbps = ["00:11:22:33:44:55", "00:11:22:33:44:56"], 10_000
+    w = shown(info)
+    w.panel.select(port)
+
+    def counts():
+        return [label.text() for label in w.counts.values()]
+    assert counts() == ["2", "—", "0", "10 Gbps"]  # broadcasts come with the second poll
+    clock = [100.0]
+    monkeypatch.setattr(spw.time, "monotonic", lambda: clock[0])
+    w.apply_status({port.if_index: sp.PortStatus(True, True, 0, 0, 7, 5, 12_150)})
+    clock[0] += 5
+    w.apply_status({port.if_index: sp.PortStatus(True, True, 0, 0, 7, 5, 12_390)})
+    assert counts() == ["2", "48 pkt/s", "12", "10 Gbps"]
+    table = w._port_tables["broadcast"]["model"]  # the same as in the tab
+    assert "48 packets/s" in [table.item(row, 3).text() for row in range(table.rowCount())]
+    assert "12,390" in w.counts["Broadcast"].toolTip() and "In 7 · out 5" in w.counts["Errors"].toolTip()
+    w.apply_status({port.if_index: sp.PortStatus(True, False, 0, 0, 7, 5, 12_390)})
+    assert counts()[3] == "—"
+
+
+def test_a_port_channels_config_has_its_members(shown):
+    info = _switch(FORTY_EIGHT, (1, 2))
+    for port in info.ports[:2]:
+        port.lag, port.lag_index = "Po1", 901
+    w = shown(info)
+    w.panel.select(info.lags[0])
+    assert w.config_text.text() == (
+        "interface Po1\n\ninterface Gi1/0/1\n channel-group 1\n\ninterface Gi1/0/2\n channel-group 1")
+    w.panel.select(info.lags[1])  # none on the panel
+    assert w.config_text.text() == "interface Po2"
+    w.panel.select(info.ports[0])  # a member: its own only
+    assert w.config_text.text() == "interface Gi1/0/1\n channel-group 1"
+
+
+def test_an_unanswered_poll_does_not_fall_back_to_the_32_bit_counters(agent, monkeypatch):
+    # 64-bit, 32-bit, 64-bit again: the last step read as thousands of Gbps.
+    for hc, old in ((sp.IF_HC_IN_OCTETS, sp.IF_IN_OCTETS), (sp.IF_HC_OUT_OCTETS, sp.IF_OUT_OCTETS),
+                    (sp.IF_HC_IN_BROADCAST, sp.IF_IN_BROADCAST)):
+        agent["mib"][hc + (2,)] = _i(9 * 10**12, 0x46)
+        agent["mib"][old + (2,)] = _i(77, 0x41)
+    args = ("127.0.0.1", "s3cret", sp.VERSION_2C)
+    status = sp.poll_status(*args, 0.3, agent["port"])[2]
+    assert (status.in_octets, status.in_broadcast) == (9 * 10**12, 9 * 10**12)
+    many, walk = sp.Session.get_many_oids, sp.Session.walk
+    hcs = (sp.IF_HC_IN_OCTETS, sp.IF_HC_OUT_OCTETS, sp.IF_HC_IN_BROADCAST)
+    monkeypatch.setattr(sp.Session, "get_many_oids", lambda self, oids:
+                        None if oids[0][:-1] in hcs else many(self, oids))
+    monkeypatch.setattr(sp.Session, "walk", lambda self, base, community=None:
+                        {} if base in hcs else walk(self, base, community))
+    assert sp.poll_counters(*args, 2, 0.3, agent["port"]) is None
+    status = sp.poll_status(*args, 0.3, agent["port"])[2]
+    assert status.oper_up is not None and status.in_octets is None and status.in_broadcast is None
 
 
 def test_neighbor_ip_is_shown_plain(qapp, agent, monkeypatch):
@@ -747,7 +882,7 @@ def test_rising_errors_turn_a_port_red_for_a_while(qapp, agent, monkeypatch):
     assert port.state == sp.ERROR and w.stats[sp.ERROR].count.text() == "1"
     w.panel.select(port)
     assert w.detail_rows()["Error"] == "+7 errors in the last 5 min"
-    assert w.detail_rows()["Errors (total)"] == "in 17 · out 0"
+    assert w.counts["Errors"].text() == "17" and "In 17 · out 0" in w.counts["Errors"].toolTip()
     assert "+7 errors lately" in w._tooltip(port)
     w.show_info(_fetch(agent))  # the minute's re-read keeps it red
     assert next(p for p in w.info.ports if p.if_index == 2).state == sp.ERROR
@@ -758,7 +893,7 @@ def test_rising_errors_turn_a_port_red_for_a_while(qapp, agent, monkeypatch):
     w.close()
 
 
-def test_removing_the_graphed_switch_keeps_the_graph_card_waiting(qapp, agent, monkeypatch):
+def test_removing_the_graphed_switch_stops_the_graph(qapp, agent, monkeypatch):
     from NetInfoView.ui import switch_panel_window as spw
     monkeypatch.setattr(spw.SwitchPanelWindow, "_sample_graph", lambda self: None)
     w = spw.SwitchPanelWindow("127.0.0.1")
@@ -766,9 +901,8 @@ def test_removing_the_graphed_switch_keeps_the_graph_card_waiting(qapp, agent, m
     w.panel.select(next(p for p in w.info.ports if p.name == "Gi1/0/2"))
     w.graph_in.append((1.0, 5.0))
     w.sections["127.0.0.1"].remove.click()
-    assert not w.graph_card.isHidden() and w.graph_title.text() == "Live traffic"
+    assert w.detail_box.isHidden()
     assert list(w.graph_in) == [] and not w._graph_timer.isActive()
-    assert w.chart_in.placeholder == "click a port to graph its traffic"
     assert w.sections == {} and w.info is None and not w.empty_title.isHidden()
     assert w.mac_model.rowCount() == 0 and w.stats[sp.CONNECTED].count.text() == "0"
     w.close()
@@ -868,7 +1002,7 @@ def test_several_switches_share_the_counts_and_mac_table(qapp, agent, monkeypatc
     w._mac_clicked(w.mac_proxy.index(0, 0))
     assert w.active is w.sections["127.0.0.2"] and w.panel.current is not None
     assert w.detail_rows()["Switch"] == "HQ-3F-SW03"
-    assert w.graph_title.text().startswith("Live traffic — HQ-3F-SW03 ")
+    assert w._graph_ip == "127.0.0.2"
     # Picking a port on the other panel unselects this one.
     w.sections["127.0.0.1"].panel.select(w.sections["127.0.0.1"].info.ports[1])
     assert w.active is w.sections["127.0.0.1"] and w.sections["127.0.0.2"].panel.current is None
@@ -950,53 +1084,26 @@ def test_vlan_list_and_port_config():
                        lag="Po3")
     assert sp.port_config(port) == (
         "interface GigabitEthernet1/0/2\n description ACC desk\n switchport mode access\n"
-        " switchport access vlan 30\n switchport voice vlan 100\n channel-group 3\n"
-        " ! link up, 1 Gbps full duplex\n!")
+        " switchport access vlan 30\n switchport voice vlan 100\n channel-group 3")
     shut = sp.PortInfo(if_index=7, name="Gi1/0/7", admin_up=False)
-    assert sp.port_config(shut) == "interface Gi1/0/7\n shutdown\n ! link administratively down\n!"
+    assert sp.port_config(shut) == "interface Gi1/0/7\n shutdown"
 
 
-def test_show_config_shows_the_selected_ports_config(qapp, agent, monkeypatch):
+def test_the_detail_shows_the_selected_ports_config(qapp, agent, monkeypatch):
     from NetInfoView.ui import switch_panel_window as spw
     monkeypatch.setattr(spw.SwitchPanelWindow, "_sample_graph", lambda self: None)
     w = spw.SwitchPanelWindow("127.0.0.1")
     w.show_info(_fetch(agent))
     assert w.detail_box.isHidden()  # no port yet
     w.panel.select(next(p for p in w.info.ports if p.name == "Gi1/0/2"))
-    assert not w.detail_box.isHidden() and w.config_box.isHidden()
-    w.config_button.click()
-    assert not w.config_box.isHidden() and w.config_button.text() == "Hide config"
+    assert not w.detail_box.isHidden() and not w.config_box.isHidden()  # nothing to click first
+    fields, config, traffic = w.detail_cards  # a card each
+    assert fields.isAncestorOf(w.port_title) and traffic.isAncestorOf(w.chart)
+    assert config.isAncestorOf(w.config_text)
+    assert fields.isAncestorOf(w.traffic["In"]) and fields.isAncestorOf(w.counts["MACs"])
     assert w.config_text.text().startswith("interface GigabitEthernet1/0/2\n description ACC desk")
     w.panel.select(next(p for p in w.info.ports if p.name == "Gi1/0/7"))
-    assert " shutdown" in w.config_text.text().splitlines()  # follows the port, stays open
-    assert not w.config_box.isHidden()
-    w.close()
-
-
-def test_show_full_config_lists_every_port(qapp, agent, monkeypatch, tmp_path):
-    from NetInfoView.ui import switch_panel_window as spw
-    w = spw.SwitchPanelWindow("127.0.0.1")
-    section_button = None
-    w.show_info(_fetch(agent))
-    section_button = w.sections["127.0.0.1"].full_config
-    assert section_button.isEnabled() and section_button.text() == "Show full config"
-    dialog = w.show_full_config("127.0.0.1")
-    text = dialog.text.toPlainText()
-    assert text.startswith("! HQ-3F-SW02 · C9200-48P · 127.0.0.1\n! Serial FOC1234X0AB")
-    assert "hostname HQ-3F-SW02" in text and text.endswith("\nend")
-    assert text.count("interface ") == len(w.info.ports)
-    assert "interface GigabitEthernet1/0/7\n shutdown" in text
-    dialog.copy()
-    assert spw.QApplication.clipboard().text() == text
-    assert dialog.copy_button.text() == "Copied" and dialog._copied.isActive()
-    dialog._copied.timeout.emit()
-    assert dialog.copy_button.text() == "Copy"
-    target = tmp_path / "sw.txt"
-    monkeypatch.setattr(spw.QFileDialog, "getSaveFileName", lambda *a: (str(target), ""))
-    dialog.save()
-    assert target.read_text(encoding="utf-8") == text + "\n"
-    assert w.show_full_config("10.9.9.9") is None
-    dialog.close()
+    assert " shutdown" in w.config_text.text().splitlines()  # follows the port
     w.close()
 
 
@@ -1115,7 +1222,7 @@ def test_port_channels_are_read_with_their_members(agent):
     ports = {p.name: p for p in info.ports}
     assert ports["Gi1/0/11"].lag_index == 200 and ports["Gi1/0/5"].lag_index == 0
     assert any(row.port == "Po1" for row in info.mac_table)
-    config = sp.switch_config(info)
+    config = "\n".join(map(sp.port_config, info.lags + info.ports))
     assert config.index("interface Port-channel1") < config.index("interface GigabitEthernet1/0/1\n")
     assert "interface GigabitEthernet1/0/11\n channel-group 1" in config
 
@@ -1187,6 +1294,89 @@ def test_neighbors_from_cdp_and_lldp_merge(agent):
     info = _fetch(agent)
     assert [(n.name, n.ip, n.protocol) for n in info.neighbors] == [
         ("core-sw1", "10.0.0.1", "LLDP, CDP"), ("ap-lobby", "10.0.0.9", "CDP")]
+
+
+def _entity(agent, rows):
+    for index, (kind, name, descr, serial, model) in rows.items():
+        for column, cell in ((5, _i(kind)), (7, _s(name)), (2, _s(descr)), (11, _s(serial)), (13, _s(model))):
+            agent["mib"][(1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, column, index)] = cell
+
+
+def test_reads_the_inventory(agent):
+    _entity(agent, {
+        1: (3, "Switch 1", "Cisco Catalyst", "FOC1234X0AB", "C9200-48P"),
+        2: (9, "Switch 1 Fixed Module 0", "C9200-48P", "FOC1234X0AB", "C9200-48P"),  # the same board
+        3: (6, "Switch 1 - Power Supply A", "PSU", "LIT0001", "PWR-C6-1KWAC"),
+        4: (8, "Switch 1 - Temp Sensor", "Sensor", "", ""),
+        5: (9, "TenGigabitEthernet1/1/1", "SFP-10GBase-SR", "AVD0001 ", "SFP-10G-SR "),
+        6: (7, "Switch 1 - Fan 1", "Fan", "N/A", "Unspecified"),
+        7: (9, "Slot 2", "Line card", "", "C9400-LC-48T"),
+        8: (10, "TenGigabitEthernet1/1/2", "GE SX", "OPM0001", "GLC-SX-MMD")})
+    args = ("127.0.0.1", "s3cret", sp.VERSION_2C, 0.3)
+    assert [(p.name, p.kind, p.model, p.serial) for p in sp.read_inventory(*args, agent["port"])] == [
+        ("Switch 1", "Chassis", "C9200-48P", "FOC1234X0AB"),
+        ("Switch 1 - Power Supply A", "Power supply", "PWR-C6-1KWAC", "LIT0001"),
+        ("TenGigabitEthernet1/1/1", "Transceiver", "SFP-10G-SR", "AVD0001"),
+        ("Slot 2", "Module", "C9400-LC-48T", ""),
+        ("TenGigabitEthernet1/1/2", "Transceiver", "GLC-SX-MMD", "OPM0001")]
+    for oid in [oid for oid in agent["mib"] if oid[:7] == (1, 3, 6, 1, 2, 1, 47)]:
+        del agent["mib"][oid]
+    assert sp.read_inventory(*args, agent["port"]) == []
+    assert sp.read_inventory("127.0.0.1", "wrong", sp.VERSION_2C, 0.05, agent["port"]) is None
+
+
+def test_the_traffic_errors_tab(shown):
+    info = _switch(FORTY_EIGHT)
+    info.ports[5].in_errors = 40  # from before
+    info.ports[6].oper_up, info.ports[6].out_errors = False, 3  # down, but had some
+    info.ports[7].oper_up = False
+    w = shown(info)
+    w.tabs[5].click()
+    assert w._tables.currentWidget() is w._port_tables["errors"]["view"]
+
+    def rows():
+        return [(row[1], *row[3:]) for row in _table(w, "errors")]
+    assert rows()[:2] == [("Gi1/0/6", "40 packets", "0 packets", "0 packets", "Past errors"),
+                          ("Gi1/0/7", "0 packets", "3 packets", "0 packets", "Past errors")] and rows()[2][-1] == "Clean"
+    assert "Gi1/0/8" not in [row[0] for row in rows()] and "No new errors" in w.shown.text()
+    for errors in (0, 1200):
+        w.apply_status({10: sp.PortStatus(True, True, 0, 0, errors, 0)})
+    assert rows()[0] == ("Gi1/0/10", "1,200 packets", "0 packets", "+1,200 packets", "Rising")
+    assert "1 port(s) with new errors" in w.shown.text()
+    proxy = w._port_tables["errors"]["proxy"]
+    w._port_row_clicked(proxy, proxy.index(0, 1))
+    assert w.panel.current.name == "Gi1/0/10"
+
+
+def test_the_inventory_tab(shown):
+    info = _switch(FORTY_EIGHT)
+    info.model, info.serial = "C9200-48P", "FOC1"
+    w = shown(info)
+    w.tabs[4].click()
+    table = w._port_tables["inventory"]
+
+    def rows():
+        proxy = table["proxy"]
+        return [tuple(proxy.index(r, c).data() for c in (1, 3, 4)) for r in range(proxy.rowCount())]
+    assert w._tables.currentWidget() is table["view"] and "Reading" in w.shown.text()
+    assert rows() == [("127.0.0.1", "C9200-48P", "FOC1")]  # known already
+    parts = [sp.Part("Switch 1", "Chassis", "C9200-48P", "FOC1"),
+             sp.Part("Switch 1 - Power Supply A", "Power supply", "PWR-C6-1KWAC", "LIT0001"),
+             sp.Part("Te1/1/1", "Transceiver", "SFP-10G-SR", "AVD0001")]
+    w._inventory_done("127.0.0.1", parts)
+    assert [row[0] for row in rows()] == ["Switch 1", "Switch 1 - Power Supply A", "Te1/1/1"]
+    assert w.tabs[4].badge.text() == "3" and w.shown.text() == "Showing 3 of 3 parts"
+    w._inventory_done("127.0.0.1", None)  # no answer once: what's known stays
+    assert len(rows()) == 3
+    table["search"].setText("lit0001")
+    assert rows() == [("Switch 1 - Power Supply A", "PWR-C6-1KWAC", "LIT0001")]
+    w._port_row_clicked(table["proxy"], table["proxy"].index(0, 1))
+    assert w.panel.current is None  # not a port
+    table["search"].setText("sfp")
+    w._port_row_clicked(table["proxy"], table["proxy"].index(0, 1))
+    assert w.panel.current.name == "Te1/1/1"
+    w.remove_switch("127.0.0.1")
+    assert rows() == [] and w.tabs[4].badge.text() == "0"
 
 
 def test_neighbor_table_in_the_panel(qapp, agent, monkeypatch):
@@ -1313,7 +1503,7 @@ def test_bandwidth_and_broadcast_tables(qapp, agent, monkeypatch):
     rows = _table(w, "bandwidth")
     assert rows[0][1:] == [port.name, port.alias or "—", "1 Gbps", "800.0 Mbps", "0 bps", "80.0 %"]
     rows = _table(w, "broadcast")
-    assert rows[0][1] == port.name and rows[0][3:] == ["3,000 /s", "Storm"]
+    assert rows[0][1] == port.name and rows[0][3:] == ["3,000 packets/s", "Storm"]
     assert w._port_tables["broadcast"]["status"].text().startswith("1 port(s) in a broadcast storm")
 
     # A row click selects its port.
@@ -1329,8 +1519,9 @@ def test_bandwidth_and_broadcast_tables(qapp, agent, monkeypatch):
     w.close()
 
 
-def test_edit_snmp_reads_the_switch_again_with_a_new_address_or_community(qapp, monkeypatch):
+def test_a_new_community_and_run_scan_update_the_switch(qapp, monkeypatch):
     from NetInfoView.ui import switch_panel_window as spw
+    from PyQt6.QtTest import QTest
     asked = []
 
     class FakeThread:
@@ -1351,26 +1542,22 @@ def test_edit_snmp_reads_the_switch_again_with_a_new_address_or_community(qapp, 
     assert asked == [("10.0.0.1", ["public"])]
     w.show_info(sp.SwitchInfo(ip="10.0.0.1", error="No SNMP answer"))
 
-    # A new community for the same switch: tried first.
-    assert w.edit_switch("10.0.0.1", "10.0.0.1", "s3cret")
-    assert asked[-1] == ("10.0.0.1", ["s3cret", "public"])
-    w.sections["10.0.0.1"].thread = None
+    w._remember("10.0.0.1", "public")
+    w._settings = type("S", (), {"switch_communities": "10.0.0.1 public"})()
+    section = w.sections["10.0.0.1"]
+    section.thread = None
+    w.start()  # nothing new typed: the one it answered to
+    assert asked[-1] == ("10.0.0.1", ["public"])
 
-    # A new address: the panel moves to it.
-    assert w.edit_switch("10.0.0.1", "10.0.0.2", "s3cret")
-    assert list(w.sections) == ["10.0.0.2"] and asked[-1] == ("10.0.0.2", ["s3cret", "public"])
-    w.sections["10.0.0.2"].thread = None
-
-    # Bad input changes nothing.
-    assert not w.edit_switch("10.0.0.2", "not-an-ip", "s3cret")
-    assert not w.edit_switch("10.0.0.2", "10.0.0.2", "")
-    assert w._snmp_problem("10.0.0.2", "10.0.0.2", "") == "Type an SNMP community."
-
-    # The dialog: cancelled is no change.
-    monkeypatch.setattr(w, "_ask_switch_snmp", lambda ip, community: None)
-    count = len(asked)
-    assert not w.edit_switch("10.0.0.2") and len(asked) == count
-    assert w.sections["10.0.0.2"].edit.text() == "Edit SNMP"
+    # A new one typed: used first, even with the old read still under way.
+    w.community.selectAll()
+    QTest.keyClicks(w.community, "s3cret")
+    w.start()
+    assert len(asked) == 3 and asked[-1] == ("10.0.0.1", ["s3cret", "public"])
+    assert "reading" in section.subtitle.text()
+    section.thread = None
+    w._read(section)  # the minute's re-read: the one it answered to first again
+    assert asked[-1] == ("10.0.0.1", ["public", "s3cret"])
     w.close()
 
 
@@ -1457,16 +1644,17 @@ def test_switches_are_chips_and_the_detail_follows_the_selected_one(qapp, agent,
     first.panel.select(first.info.ports[1])
     for _ in range(6):
         qapp.processEvents()
-    w._page.verticalScrollBar().setValue(300)
+    w._page.verticalScrollBar().setValue(700)  # room to scroll back as the first one shrinks
+    assert w._page.verticalScrollBar().value() > 600
     top = second.mapTo(w._page.viewport(), spw.QPoint(0, 0)).y()
     second.panel.select(second.info.ports[1])
     for _ in range(3):
         qapp.processEvents()
-    assert w._port_rect() is not None and _beside(w)
+    assert _docked(w)
     assert second.mapTo(w._page.viewport(), spw.QPoint(0, 0)).y() == top  # stays under the mouse
     w.hosts._chips[0].click()  # the other one taken off: the card stays with its port
-    _until(qapp, lambda: _beside(w))
-    assert list(w.sections) == ["127.0.0.2"] and not w.detail_box.isHidden() and _beside(w)
+    _until(qapp, lambda: _docked(w))
+    assert list(w.sections) == ["127.0.0.2"] and not w.detail_box.isHidden() and _docked(w)
     w.hosts._chips[0].click()
     assert w.sections == {} and w.detail_box.isHidden() and w.hosts._chips == []
     assert w.detail_rows() == {} and w.legend.isHidden()
@@ -1573,17 +1761,20 @@ def _until(qapp, settled, seconds=3):
         time.sleep(0.005)
 
 
-def _beside(w):
-    """The detail's card is next to its port (under or over one in a single
-    row), off it, and on the page."""
-    card, port = w.detail_box.geometry(), w._port_rect()
-    if w._detail_side:
-        gap = min(abs(card.top() - port.bottom()), abs(port.top() - card.bottom()))
-        return (not card.intersects(port) and gap <= 12 and w._page.widget().rect().contains(card)
-                and card.left() <= port.right() and card.right() >= port.left())
-    gap = min(abs(card.left() - port.right()), abs(port.left() - card.right()))
-    return (not card.intersects(port) and gap <= 12 and w._page.widget().rect().contains(card)
-            and card.top() <= port.bottom() and card.bottom() >= port.top())
+def _docked(w):
+    """The detail is at the right of its switch's ports, off them, the
+    legend and the cards under, all of it in its card."""
+    from PyQt6.QtCore import QPoint, QRect
+    content, section, card = w._page.widget(), w.active, w.detail_box.geometry()
+
+    def place(widget):
+        return QRect(widget.mapTo(content, QPoint(0, 0)), widget.size())
+    ports, legend, whole = place(section.scroll), place(w.legend), place(w.panel_card)
+    legend.setWidth(w.legend.sizeHint().width() - 20)
+    others = [place(s) for s in w.sections.values() if s is not section]
+    return (card.top() == ports.top() and 0 < card.left() - ports.right() <= 17
+            and whole.contains(card) and card.right() <= w._page.viewport().width() - 8
+            and not any(card.intersects(other) for other in [legend, *others]))
 
 
 def _switch(names, lags=(), ip="127.0.0.1", model=""):
@@ -1630,13 +1821,15 @@ FORTY_EIGHT = [f"Gi1/0/{n}" for n in range(1, 49)] + [f"Te1/1/{n}" for n in rang
 
 
 @pytest.mark.parametrize("width", [1000, 1320, 1512])
-def test_the_panel_spans_the_card_without_side_scrolling(shown, width):
+def test_the_panel_fits_the_card_without_side_scrolling(shown, width):
     w = shown(_switch(FORTY_EIGHT, (1, 2, 100, 1000)), width)
     for size in (width, 1500, width):  # and again once narrowed back
         w.resize(size, 800)
         shown.settle()
         section = w.active
-        assert section.panel.width() == section.scroll.width() == section.width() - 40
+        assert section.panel.width() <= section.scroll.width() == section.width() - 40
+        assert (section.panel.width() == section.scroll.width()
+                or section.panel.box_w == section.panel.MAX_W)  # as large as it gets
         assert section.scroll.horizontalScrollBar().maximum() == 0
         assert section.scroll.viewport().height() >= section.panel.height()  # nothing cut
         assert w._page.widget().width() == w._page.viewport().width()
@@ -1645,8 +1838,7 @@ def test_the_panel_spans_the_card_without_side_scrolling(shown, width):
 def test_the_pages_scroll_bar_does_not_resize_the_ports(shown):
     # Taller boxes could bring the bar, which narrows them, which takes it away...
     w = shown(_switch(FORTY_EIGHT), 1100, 400)
-    w.graph_card.hide()  # a page that fits on the screen
-    w._tables_card.setMinimumHeight(100)
+    w._tables_card.setMinimumHeight(100)  # a page that fits on the screen
     seen = set()
     for height in (400, 820):
         w.resize(1100, height)
@@ -1677,30 +1869,88 @@ def test_a_port_channels_name_is_never_cut_to_another_one(qapp, monkeypatch):
         assert all(wide <= room for _, wide, room, _ in lags)
 
 
-def test_the_detail_pops_out_beside_the_port_clicked(shown):
+def test_the_detail_shows_at_the_right_of_the_ports(shown, qapp):
     w = shown(_switch([f"Gi{s}/0/{n}" for s in (1, 2, 3) for n in range(1, 49)], (1, 2)))
     ports = {p.name: p for p in w.info.ports + w.info.lags}
-    assert w.detail_box.isHidden() and w.detail_box.shadow.isHidden()
-    for name in ("Gi1/0/1", "Gi2/0/24", "Gi1/0/47", "Gi3/0/48", "Po2"):  # one click each
-        _click(w, ports[name])
+    assert w.detail_box.isHidden()
+    box, wide = w.panel.box_w, w.active.scroll.width()
+    for name in ("Gi1/0/1", "Gi2/0/24", "Gi1/0/47", "Gi3/0/48", "Po2"):
+        w.panel.select(ports[name])
         shown.settle()
-        assert w.port_title.text() == name and not w.detail_box.isHidden() and _beside(w)
-    _click(w, ports["Gi1/0/1"])
-    assert w.detail_box.x() > w._port_rect().right()
-    _click(w, ports["Gi1/0/47"])  # no room on its right
-    assert w.detail_box.geometry().right() < w._port_rect().left()
-    top = w.detail_box.mapTo(w, w.detail_box.rect().topLeft()).y()
-    bar = w._page.verticalScrollBar()
-    bar.setValue(bar.value() + 50)  # goes along with the page
-    assert w.detail_box.mapTo(w, w.detail_box.rect().topLeft()).y() == top - 50
-    for size in ((1000, 600), (1500, 900)):
+        assert w.port_title.text() == name and not w.detail_box.isHidden() and _docked(w)
+        assert w.panel.box_w == box  # the ports stay as large, and scroll sideways
+        left = w.panel.mapTo(w.active.scroll, w.panel.rect_of(ports[name]).topLeft().toPoint()).x()
+        assert 0 <= left <= w.active.scroll.width() - box  # the one picked in sight
+        assert w.active.scroll.viewport().height() >= w.panel.height()
+    assert w.active.scroll.horizontalScrollBar().maximum() > 0
+    for size in ((1000, 600), (1500, 900), (1300, 800)):
         w.resize(*size)
         shown.settle()
-        assert _beside(w)
-    short = w.detail_box.height()
-    w.config_button.click()
+        assert _docked(w)
+    w.folds[0][0].click()  # the config, hidden at first
     shown.settle()
-    assert w.detail_box.height() > short and _beside(w)
+    short = w.detail_box.height()
+    w.config_text.setText("\n".join(["interface Gi1/0/1"] * 20))  # longer: the detail grows
+    _until(qapp, lambda: w.detail_box.height() > short)
+    assert w.detail_box.height() > short and _docked(w)
+    w.close_detail()  # the ports have the room back
+    shown.settle()
+    assert w.active.scroll.width() == wide and w.active.scroll.horizontalScrollBar().maximum() == 0
+
+
+@pytest.mark.parametrize("names", [FORTY_EIGHT, [f"Gi1/0/{n}" for n in range(1, 9)]])
+def test_the_ports_zoom(shown, names):
+    from NetInfoView.ui import switch_panel_window as spw
+    from PyQt6.QtCore import QPoint, QPointF, Qt
+    from PyQt6.QtGui import QWheelEvent
+    w = shown(_switch(names, (1,)), 1320)
+    w.show_info(_switch(names, ip="127.0.0.2"))
+    shown.settle()
+    first, second = w.sections.values()
+    fits = first.panel.box_w
+    w.zoom_by(spw.ZOOM_STEP)
+    for section in (first, second):  # every switch's
+        assert section.panel.box_w == pytest.approx(fits * 1.25)
+    for _ in range(9):
+        w.zoom_by(spw.ZOOM_STEP)
+    shown.settle()
+    assert first.panel.box_w == pytest.approx(fits * 3)
+    assert (first.scroll.horizontalScrollBar().maximum() > 0) == (names is FORTY_EIGHT)
+    assert first.scroll.viewport().height() >= first.panel.height()
+    for _ in range(9):
+        w.zoom_by(1 / spw.ZOOM_STEP)
+    assert first.panel.TINY_W <= first.panel.box_w < fits
+    assert not first.panel.grab().isNull()
+    w.set_zoom(1.0)
+    shown.settle()
+    assert first.panel.box_w == fits
+
+    def wheel(modifier):
+        event = QWheelEvent(QPointF(5, 5), QPointF(5, 5), QPoint(), QPoint(0, 120),
+                            Qt.MouseButton.NoButton, modifier, Qt.ScrollPhase.NoScrollPhase, False)
+        first.panel.wheelEvent(event)
+        return event.isAccepted()
+    assert not wheel(Qt.KeyboardModifier.NoModifier) and first.panel.box_w == fits  # scrolls the page
+    assert wheel(Qt.KeyboardModifier.ControlModifier) and first.panel.box_w > fits
+    first.panel.select(first.info.ports[5])
+    shown.settle()
+    assert _docked(w)
+
+
+def test_zooming_keeps_the_port_under_the_mouse(shown):
+    w = shown(_switch(FORTY_EIGHT), 1320)
+    port = w.info.ports[30]
+    w.set_zoom(1.6)  # wider than the card: there's somewhere to scroll
+    w.active.scroll.horizontalScrollBar().setValue(200)
+    shown.settle()
+
+    def on_screen():
+        return w.panel.mapTo(w, w.panel.rect_of(port).center().toPoint())
+    for _ in range(3):
+        before = on_screen()
+        w.panel.zoom_requested.emit(1.2, w.panel.rect_of(port).center())
+        shown.settle()
+        assert abs(on_screen().x() - before.x()) < w.panel.box_w
 
 
 def test_the_detail_closes_and_the_port_stays_picked(shown):
@@ -1715,13 +1965,13 @@ def test_the_detail_closes_and_the_port_stays_picked(shown):
     def escape(widget):
         return lambda: QTest.keyClick(widget, Qt.Key.Key_Escape)
     for close in (w.detail_close.click, blank, escape(w), escape(w.community), escape(w.mac_view),
-                  escape(w.config_button), escape(w.port_title)):
+                  escape(w.config_text), escape(w.port_title)):
         _click(w, port)
         here = (w.active.ip, port.if_index)
         assert not w.detail_box.isHidden() and w.mac_proxy.port == here
         assert w._hover_text(port) == "" != w._hover_text(w.info.ports[0])
         close()
-        assert w.detail_box.isHidden() and w.detail_box.shadow.isHidden()
+        assert w.detail_box.isHidden()
         assert w.panel.current is port and w.mac_proxy.port == here
         assert w._graph_port == port.if_index and w._hover_text(port)
         w.apply_status({port.if_index: sp.PortStatus(True, True, 0, 0, 0, 0)})
@@ -1729,7 +1979,7 @@ def test_the_detail_closes_and_the_port_stays_picked(shown):
     _click(w, port)  # a click on the port does
     assert not w.detail_box.isHidden() and w.mac_proxy.port is not None
     _click(w, port)  # and the next one puts it away
-    assert w.detail_box.isHidden() and w.detail_box.shadow.isHidden() and w.mac_proxy.port is None
+    assert w.detail_box.isHidden() and w.mac_proxy.port is None
 
 
 def test_the_open_detail_stays_put_through_the_polls(shown, qapp):
@@ -1745,7 +1995,7 @@ def test_the_open_detail_stays_put_through_the_polls(shown, qapp):
     for n in range(3):
         w.apply_status({port.if_index: sp.PortStatus(True, True, n * 10**6, 0, n * 5, 0)})
         shown.settle()
-        assert w.detail_box.pos() == at and qapp.focusWidget() is focused and _beside(w)
+        assert w.detail_box.pos() == at and qapp.focusWidget() is focused and _docked(w)
     assert len(w.detail_rows()) > rows  # the errors' rows: taller, in the same place
     assert w.detail_box.height() >= w.detail_box.heightForWidth(w.detail_box.width())
     w.show_info(_switch(FORTY_EIGHT))  # the full re-read
@@ -1755,17 +2005,19 @@ def test_the_open_detail_stays_put_through_the_polls(shown, qapp):
     assert w.panel.current is None and w.detail_box.isHidden() and w.detail_rows() == {}
 
 
-def test_a_table_row_opens_the_detail_without_scrolling(shown):
-    w = shown(_switch([f"Gi{s}/0/{n}" for s in (1, 2, 3) for n in range(1, 49)]), height=600)
+@pytest.mark.parametrize("count", [8, 48])
+def test_a_table_row_opens_the_detail_and_stays_under_the_mouse(shown, count):
+    w = shown(_switch([f"Gi{s}/0/{n}" for s in (1, 2)[:count // 24 or 1] for n in range(1, count + 1)]),
+              height=600)
     w.tabs[2].click()
     bar = w._page.verticalScrollBar()
     bar.setValue(bar.maximum())
-    at = bar.value()
+    top = w._top_of(w._tables_card)
     table = w._port_tables["bandwidth"]
     w._port_row_clicked(table["proxy"], table["proxy"].index(0, 0))
+    assert w._top_of(w._tables_card) == top
     shown.settle()
-    assert bar.value() == at and not w.detail_box.isHidden() and _beside(w)
-    assert w.detail_box.geometry().bottom() < w._tables_card.y()  # the next row in reach
+    assert w._top_of(w._tables_card) == top and not w.detail_box.isHidden() and _docked(w)
 
 
 def test_a_long_switch_name_on_the_mac_tab_does_not_widen_the_page(shown):
@@ -1802,60 +2054,23 @@ def test_the_detail_is_never_cut_by_a_window_narrower_than_the_page(shown):
         for widget in (w.detail_box, w.detail_close):
             left = widget.mapTo(view, QPoint(0, 0)).x()
             assert left >= 0 and left + widget.width() <= view.width(), port.name
-        assert _beside(w)
+        assert _docked(w)
 
 
-def test_a_port_in_a_single_row_has_its_detail_under_it(shown):
+def test_few_ports_make_room_for_the_detail(shown):
     info = _switch([f"Gi1/0/{n}" for n in range(1, 9)])
     w = shown(info, 1320, 900)
-    for port in info.ports:  # each still in reach with the last one's card open
-        centre = w.panel.rect_of(port).center().toPoint()
-        assert w.childAt(w.panel.mapTo(w, centre)) is w.panel
+    low = w.panel_card.height()
+    for port in info.ports:
         _click(w, port)
         shown.settle()
-        assert w.port_title.text() == port.name and w._detail_side == "under" and _beside(w)
-    at = w.detail_box.pos()
-    w.apply_status({port.if_index: sp.PortStatus(True, True, 0, 0, 5, 0)})
+        assert w.port_title.text() == port.name and _docked(w)
+    w.apply_status({port.if_index: sp.PortStatus(True, True, 0, 0, 5, 0)})  # more rows
     shown.settle()
-    assert w._detail_side == "under" and w.detail_box.pos() == at
-
-
-def test_a_port_in_a_single_row_has_its_detail_over_or_beside_it_without_room_under(shown):
-    w = shown(_switch([f"Gi{s}/0/{n}" for s in (1, 2, 3) for n in range(1, 49)], (1, 2)), 1320, 900)
-    lag = w.info.lags[0]
-    bar = w._page.verticalScrollBar()
-    sides = set()
-    for at in range(0, bar.maximum() + 1, 20):
-        bar.setValue(at)
-        w.panel.select(None)
-        w.panel.select(lag)
-        w._open_detail()
-        shown.settle()
-        assert _beside(w)
-        sides.add(w._detail_side)
-    assert "over" in sides
-    w.resize(1320, 420)  # no room for it either way
+    assert _docked(w) and w.panel_card.height() > low
+    w.close_detail()
     shown.settle()
-    w._open_detail()
-    assert w._detail_side is None and _beside(w)
-
-
-def test_a_detail_over_its_port_moves_aside_when_polls_make_it_taller(shown, monkeypatch):
-    from NetInfoView.ui import switch_panel_window as spw
-    clock = [1000.0]
-    monkeypatch.setattr(spw.time, "monotonic", lambda: clock[0])
-    info = _switch([f"Gi1/0/{n}" for n in range(1, 9)])
-    port = info.ports[3]
-    port.speed_mbps, port.vlan, port.changed_ago = 1000, 10, 90000  # a few rows more from the start
-    w = shown(info, 1320, 660)
-    w.panel.select(port)
-    shown.settle()
-    assert w._detail_side == "over" and _beside(w)
-    for n, errors in ((1, 0), (2, 0), (3, 4)):  # Broadcast, then Error rows
-        clock[0] += 10
-        w.apply_status({port.if_index: sp.PortStatus(True, True, n * 10**6, 0, errors, 0, n * 10)})
-        shown.settle()
-    assert w._detail_side is None and _beside(w)
+    assert w.panel_card.height() == low
 
 
 def test_long_text_without_spaces_wraps_in_the_detail(shown):
@@ -1871,9 +2086,7 @@ def test_long_text_without_spaces_wraps_in_the_detail(shown):
     w = shown(info)
     w.panel.select(port)
     shown.settle()
-    tiles = w.traffic_box.height()
-    w.config_button.click()
-    shown.settle()
+    tiles = w.traffic_box.sizeHint().height()
     assert w.traffic_box.height() == tiles and w.detail_rows()["Description"] == port.alias
     texts = w.detail_box.findChildren(WrapText)
     for text in texts:  # all of it in sight

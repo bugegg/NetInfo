@@ -174,66 +174,24 @@ class WrapText(QTextEdit):
         return QSize(1, 1)
 
 
-class CardShadow(QWidget):
-    """A floating card's soft shadow, painted by a plain widget behind it: a
-    QGraphicsDropShadowEffect blurs the whole card again at every change."""
-
-    SPREAD, DROP = 18, 4
-
-    def __init__(self, parent: QWidget) -> None:
-        super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.strength = 60
-
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        n = self.SPREAD
-        card = QRectF(self.rect()).adjusted(n, n, -n, -n)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(0, 0, 0, self.strength))
-        painter.drawRoundedRect(card, 10, 10)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        for i in range(n):  # fading out, a ring at a time
-            painter.setPen(QPen(QColor(0, 0, 0, round(self.strength * (1 - (i + 1) / n) ** 2)), 1))
-            painter.drawRoundedRect(card.adjusted(-i - .5, -i - .5, i + .5, i + .5), 10.5 + i, 10.5 + i)
-
-
 class FloatingCard(QFrame):
-    """A card laid over the rest of its parent, in no layout: it's moved and
-    sized by whoever shows it, its shadow going along."""
+    """Cards in no layout: they're moved and sized by whoever shows them."""
 
     #: What's in it changed in a way that may change its height.
     reshaped = pyqtSignal()
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
-        self.shadow = CardShadow(parent)
-        self.shadow.hide()
         self.hide()
-
-    def set_dark(self, dark: bool) -> None:
-        self.shadow.strength = 130 if dark else 60
-        self.shadow.update()
 
     def fitting_height(self, width: int) -> int:
         """The height its contents take at `width`."""
         self.layout().activate()
         return max(self.heightForWidth(width), self.minimumSizeHint().height())
 
-    def setVisible(self, visible: bool) -> None:
-        super().setVisible(visible)
-        self.shadow.setVisible(visible)
-        self.shadow.raise_()
-        self.raise_()
-
     def event(self, event) -> bool:
         handled = super().event(event)
-        kind = event.type()
-        if kind in (QEvent.Type.Move, QEvent.Type.Resize):
-            n = CardShadow.SPREAD
-            self.shadow.setGeometry(self.geometry().adjusted(-n, -n, n, n).translated(0, CardShadow.DROP))
-        elif kind == QEvent.Type.LayoutRequest:
+        if event.type() == QEvent.Type.LayoutRequest:
             self.reshaped.emit()
         return handled
 

@@ -13,7 +13,7 @@ import html
 import ipaddress
 from collections.abc import Callable
 
-from PyQt6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer
+from PyQt6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QFileDialog,
@@ -165,6 +165,9 @@ class TopologyWindow(QWidget):
     """A non-modal window: the switches to start from and the SNMP
     community, then the diagram of everything found from them."""
 
+    #: The communities typed, once used: for Settings.
+    community_typed = pyqtSignal(str)
+
     def __init__(self, ip: str = "", communities: list[str] | None = None,
                  parent: QWidget | None = None, settings=None,
                  open_switch_panel: Callable[[str], object] | None = None) -> None:
@@ -220,6 +223,9 @@ class TopologyWindow(QWidget):
         self.community.setEchoMode(QLineEdit.EchoMode.Password)
         self.community.setToolTip("SNMP read communities (v2c/v1), comma-separated")
         self.community.returnPressed.connect(self.start)
+        #: Edited by the user since the last Discover.
+        self._community_changed = False
+        self.community.textEdited.connect(lambda: setattr(self, "_community_changed", True))
         self.reveal = QAction(self.community)
         self.reveal.triggered.connect(self._toggle_reveal)
         self.community.addAction(self.reveal, QLineEdit.ActionPosition.TrailingPosition)
@@ -715,6 +721,9 @@ class TopologyWindow(QWidget):
             return
         self.stop()
         self._communities = communities
+        if self._community_changed:
+            self._community_changed = False
+            self.community_typed.emit(", ".join(communities))
         self.infos.clear()
         self.failed.clear()
         self._asked.clear()

@@ -253,6 +253,18 @@ class Neighbor:
 
 
 @dataclass
+class Part:
+    """A piece of the switch's hardware with a model or serial of its own."""
+    #: What the switch calls it: "Switch 1", "TenGigabitEthernet1/1/1".
+    name: str
+    #: "Chassis", "Module", "Power supply", "Transceiver"...
+    kind: str
+    model: str = ""
+    serial: str = ""
+    descr: str = ""
+
+
+@dataclass
 class SwitchInfo:
     ip: str
     community: str = ""
@@ -348,13 +360,15 @@ class Session:
                     rows[found[len(base):]] = (tag, raw)
         return rows
 
-    def get_many_oids(self, oids: list[tuple[int, ...]]) -> list[tuple[int, bytes]]:
+    def get_many_oids(self, oids: list[tuple[int, ...]]) -> list[tuple[int, bytes]] | None:
         """The values of `oids` from one GET, in order; [] when any is
-        missing or nothing answers."""
+        missing, None when nothing answers."""
         answer = self._send(
             lambda rid: snmp_test.build_get(rid, oids, self.community.encode(), self.version),
             snmp_test.parse_response, 2)
-        if not answer or answer[0] or len(answer[1]) != len(oids):
+        if not answer:
+            return None
+        if answer[0] or len(answer[1]) != len(oids):
             return []
         cells = [(tag, raw) for _, tag, raw in answer[1]]
         return [] if any(tag in _END for tag, _ in cells) else cells
@@ -521,8 +535,8 @@ def vlan_list(bitmaps: list[bytes]) -> str:
 
 def port_config(port: PortInfo) -> str:
     """The port's interface configuration, as far as SNMP tells, in Cisco
-    IOS style: what "show running-config interface" would mostly show, and
-    the live link state as comments. Not the real running-config."""
+    IOS style: what "show running-config interface" would mostly show. Not
+    the real running-config."""
     lines = [f"interface {port.descr or port.name}"]
     if port.alias:
         lines.append(f" description {port.alias}")
@@ -544,26 +558,7 @@ def port_config(port: PortInfo) -> str:
                      else f" ! member of {port.lag}")
     if not port.admin_up:
         lines.append(" shutdown")
-    status = "administratively down" if not port.admin_up else (
-        "err-disabled (" + port.err_disabled + ")" if port.err_disabled else
-        "up" if port.oper_up else "down")
-    speed = " ".join(part for part in (format_speed(port.speed_mbps),
-                                       f"{port.duplex} duplex" if port.duplex else "") if part)
-    lines.append(f" ! link {status}" + (f", {speed}" if speed else ""))
-    lines.append("!")
     return "\n".join(lines)
-
-
-def switch_config(info: SwitchInfo) -> str:
-    """Every front-panel port's configuration (port_config), under the
-    switch's name, in Cisco IOS style. Not the real running-config."""
-    head = [f"! {' · '.join(part for part in (info.name, info.model, info.ip) if part)}"]
-    if info.serial:
-        head.append(f"! Serial {info.serial}")
-    head += ["! Rebuilt from SNMP (IF-MIB, VLAN and trunk tables): not the running-config", "!"]
-    if info.name:
-        head += [f"hostname {info.name.split('.')[0]}", "!"]
-    return "\n".join(head + [port_config(port) for port in info.lags + info.ports]) + "\nend"
 
 
 def format_ago(seconds: float | None) -> str:
@@ -1125,6 +1120,58 @@ def packet_rate(before: int | None, after: int | None, seconds: float) -> float 
     return (after - before) / seconds
 
 
+#: entPhysicalName, and the kinds of part by their entPhysicalClass.
+ENT_NAME = (1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 7)
+PART_KINDS = {3: "Chassis", 6: "Power supply", 7: "Fan", 9: "Module", 10: "Transceiver", 11: "Stack", 12: "CPU"}
+#: What agents answer for "none".
+_NO_PART = {"", "n/a", "na", "none", "unknown", "unspecified", "not available", "not specified", "0"}
+_TRANSCEIVER = re.compile(r"\b(?:Q?SFP|XFP|GBIC|CFP|transceiver)|\d+G?base", re.I)
+
+
+def read_inventory(ip: str, community: str, version: int, timeout: float = DEFAULT_TIMEOUT,
+                   port: int = SNMP_PORT) -> list[Part] | None:
+    """The parts of `ip` with a model or serial, from ENTITY-MIB, in its
+    order; None when the switch doesn't answer. Apart from fetch(): a
+    chassis lists thousands of parts, and they hardly ever change."""
+    def known(cell) -> str:
+        text = _text(cell).strip()
+        return "" if text.lower() in _NO_PART else text
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect((ip, port))
+            session = Session(sock, community, version)
+            if session.get(SYS_OBJECT_ID) is None:
+                return None
+            serials = {index: text for index, cell in session.walk(snmp_test.ENT_SERIAL).items()
+                       if (text := known(cell))}
+            models = {index: text for index, cell in session.walk(snmp_test.ENT_MODEL).items()
+                      if (text := known(cell))}
+            indexes = sorted(index for index in serials.keys() | models.keys() if len(index) == 1)
+            kinds, names, descrs = (
+                session.get_many(oid, [index[0] for index in indexes])
+                for oid in (snmp_test.ENT_CLASS, ENT_NAME, snmp_test.ENT_DESCR))
+    except OSError:
+        return None
+    parts, seen = [], {}
+    for index in indexes:
+        name, descr = _text(names.get(index)).strip(), _text(descrs.get(index)).strip()
+        kind = PART_KINDS.get(_int(kinds.get(index)), "Other")
+        model, serial = models.get(index, ""), serials.get(index, "")
+        if kind in ("Module", "Other") and _TRANSCEIVER.search(f"{model} {descr}"):
+            kind = "Transceiver"
+        part = Part(name or descr or f"Part {index[0]}", kind, model, serial, descr)
+        # A stack, its member and the board inside it may all give the same
+        # serial: one row, the chassis'.
+        twin = seen.get((model, serial)) if serial else None
+        if twin is None:
+            seen[model, serial] = len(parts)
+            parts.append(part)
+        elif kind == "Chassis" and parts[twin].kind != "Chassis":
+            parts[twin] = part
+    return parts
+
+
 def poll_status(ip: str, community: str, version: int, timeout: float = DEFAULT_TIMEOUT,
                 port: int = SNMP_PORT) -> dict[int, PortStatus]:
     """{ifIndex: PortStatus} for every interface: the six small tables a
@@ -1143,11 +1190,19 @@ def poll_status(ip: str, community: str, version: int, timeout: float = DEFAULT_
                 counters_in, counters_out = session.walk(IF_HC_IN_OCTETS), session.walk(IF_HC_OUT_OCTETS)
             else:
                 counters_in, counters_out = {}, {}
-            if not counters_in:
+            first = next(iter(oper), None)
+
+            def lacks(base: tuple[int, ...]) -> bool:
+                """The switch says it has no such counters. Not when it just
+                didn't answer: the 32-bit ones once, then the 64-bit ones
+                again, would read as a huge burst."""
+                return version != VERSION_2C or (
+                    first is not None and session.get_many_oids([base + first]) == [])
+            if not counters_in and lacks(IF_HC_IN_OCTETS):
                 counters_in, counters_out = session.walk(IF_IN_OCTETS), session.walk(IF_OUT_OCTETS)
             errors_in, errors_out = session.walk(IF_IN_ERRORS), session.walk(IF_OUT_ERRORS)
             broadcast = session.walk(IF_HC_IN_BROADCAST) if version == VERSION_2C else {}
-            if not broadcast:
+            if not broadcast and lacks(IF_HC_IN_BROADCAST):
                 broadcast = session.walk(IF_IN_BROADCAST)
     except OSError:
         return {}
@@ -1183,6 +1238,10 @@ def poll_counters(ip: str, community: str, version: int, if_index: int,
             session = Session(sock, community, version)
             for in_oid, out_oid in tables:
                 values = session.get_many_oids([in_oid + (if_index,), out_oid + (if_index,)])
+                if values is None:
+                    # Not the 32-bit ones instead: next to a 64-bit reading
+                    # they'd make a huge burst.
+                    return None
                 if len(values) == 2:
                     return _int(values[0]), _int(values[1])
     except OSError:
