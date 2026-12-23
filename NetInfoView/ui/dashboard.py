@@ -172,6 +172,9 @@ def computer_name() -> str:
     return QSysInfo.machineHostName().split(".")[0]
 
 
+#: The grid header's Columns button, at its right end.
+COLUMNS_BUTTON_WIDTH = 28
+
 class ElidedLabel(QLabel):
     """A one-line label that ends in "…" when it doesn't fit, with the
     full text as its tooltip (a long Mac name in the narrow sidebar)."""
@@ -1344,7 +1347,19 @@ class Dashboard(QWidget):
             seg.addWidget(button)
         filters.addWidget(segment)
 
-        columns = self._menu_button("Columns", "columns", (), "large")
+        # A small button at the right end of the grid's header, over it; a
+        # right-click on the header gives the same menu.
+        header = w._table.horizontalHeader()
+        columns = self.columns_button = QToolButton(header)
+        columns.setText("Columns")
+        columns.setObjectName("columnsButton")
+        columns.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        columns.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        columns.setCursor(Qt.CursorShape.PointingHandCursor)
+        columns.setToolTip("Choose the grid's columns")
+        columns.setMenu(QMenu(columns))
+        self._icon(columns, "columns")
+        header.installEventFilter(self)
         menu = columns.menu()
         for index, column in enumerate(COLUMNS):
             if column.key in EXCLUDED_COLUMNS:
@@ -1353,7 +1368,9 @@ class Dashboard(QWidget):
             action.setChecked(column.key in GRID_COLUMNS)
             action.toggled.connect(lambda checked, i=index: self.set_column_visible(i, checked))
             menu.addAction(action)
-        filters.addWidget(columns)
+        header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        header.customContextMenuRequested.connect(
+            lambda at: menu.popup(header.mapToGlobal(at)))
         return filters
 
     # -- host tabs -----------------------------------------------------------
@@ -1547,7 +1564,8 @@ class Dashboard(QWidget):
         stretch = column_index(STRETCH_COLUMN)
         others = sum(header.sectionSize(i) for i in range(header.count())
                      if i != stretch and not header.isSectionHidden(i))
-        width = max(STRETCH_MIN_WIDTH, table.viewport().width() - others)
+        # Clear of the Columns button at the header's end.
+        width = max(STRETCH_MIN_WIDTH, table.viewport().width() - COLUMNS_BUTTON_WIDTH - others)
         self._fitting = True
         try:
             header.resizeSection(stretch, width)
@@ -1565,6 +1583,9 @@ class Dashboard(QWidget):
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Type.Resize and obj is self.window._table.viewport():
             self.fit_stretch_column()
+        if event.type() == QEvent.Type.Resize and obj is self.window._table.horizontalHeader():
+            self.columns_button.setGeometry(obj.width() - COLUMNS_BUTTON_WIDTH, 0,
+                                            COLUMNS_BUTTON_WIDTH, obj.height() - 1)
         return super().eventFilter(obj, event)
 
     def _build_inspector(self) -> None:
@@ -2144,6 +2165,10 @@ def apply_theme(window) -> None:
         QHeaderView::section {{ background: {c['surface']}; color: {c['ink']}; border: none;
             border-bottom: 1px solid {c['border']}; border-right: 1px solid {c['border']};
             padding: 4px 8px; }}
+        QToolButton#columnsButton {{ background: {c['surface']}; border: none;
+            border-left: 1px solid {c['border']}; padding: 0; }}
+        QToolButton#columnsButton:hover {{ background: {c['bg']}; }}
+        QToolButton#columnsButton::menu-indicator {{ image: none; width: 0; }}
         QTableCornerButton::section {{ background: {c['surface']}; border: none; }}
         QTabWidget::pane {{ border: none; background: {c['bg']}; padding-top: 6px; }}
         QTabWidget::tab-bar {{ left: 0; }}

@@ -134,6 +134,10 @@ def test_columns_menu_retains_access_to_every_existing_column(window):
     assert window._table.isColumnHidden(index)
     next(a for a in button.menu().actions() if a.text() == 'Open Ports').trigger()
     assert not window._table.isColumnHidden(index)
+    # At the right end of the grid's header, and on a right-click of the grid's header.
+    header = window._table.horizontalHeader()
+    assert button.parent() is header
+    assert header.contextMenuPolicy() == Qt.ContextMenuPolicy.CustomContextMenu
 
 
 def test_latency_axis_ticks_are_whole_numbers_and_labels_fit():
