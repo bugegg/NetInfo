@@ -885,7 +885,28 @@ class MainWindow(QMainWindow):
 
     def _set_host_tabs(self, names: list[str]) -> None:
         self.settings.host_tabs = "\n".join(dict.fromkeys(n for n in names if n))
+        # A filter goes with its tab.
+        modes = self._tab_display_modes()
+        self._save_tab_display_modes({n: m for n, m in modes.items() if n in names})
         self._dashboard.refresh_tabs()
+
+    def _tab_display_modes(self) -> dict[str, DisplayMode]:
+        """Each tab's own All / Online / Offline filter, by tab name."""
+        modes = {}
+        for line in self.settings.tab_display_modes.split("\n"):
+            mode, _, name = line.partition("\t")
+            if name and mode in DisplayMode._value2member_map_:
+                modes[name] = DisplayMode(mode)
+        return modes
+
+    def _save_tab_display_modes(self, modes: dict[str, DisplayMode]) -> None:
+        self.settings.tab_display_modes = "\n".join(
+            f"{mode.value}\t{name}" for name, mode in modes.items() if mode is not DisplayMode.ALL)
+
+    def _display_mode_for(self, tab: str | None) -> DisplayMode:
+        if tab is None:
+            return self.settings.display_mode
+        return self._tab_display_modes().get(tab, DisplayMode.ALL)
 
     def _adopt_groups(self) -> None:
         """A tab for every group the hosts carry (from a host-list file)."""
@@ -897,6 +918,7 @@ class MainWindow(QMainWindow):
     def show_host_tab(self, name: str | None) -> None:
         """Show only the hosts of tab `name`; None shows every host."""
         self._proxy.set_group(name)
+        self._apply_display_mode(self._display_mode_for(name))  # the tab's own filter
         self._dashboard.refresh_tabs()
         self._dashboard.refresh()
         self._update_status_bar()
@@ -936,6 +958,8 @@ class MainWindow(QMainWindow):
             if entry.group == old:
                 entry.group = new
                 self._model.refresh_row_for_key(entry.key)
+        modes = self._tab_display_modes()
+        self._save_tab_display_modes({new if n == old else n: m for n, m in modes.items()})
         self._set_host_tabs([new if n == old else n for n in self.host_tabs()])
         if self._proxy.group == old:
             self._proxy.set_group(new)
@@ -1748,10 +1772,20 @@ class MainWindow(QMainWindow):
             self._set_display_mode(DisplayMode.ALL)
 
     def _set_display_mode(self, mode: DisplayMode) -> None:
-        self._display_actions[mode].setChecked(True)
-        self.settings.display_mode = mode
-        self._proxy.set_display_mode(mode)
+        """Set the open tab's filter: each tab keeps its own."""
+        tab = self._proxy.group
+        if tab is None:
+            self.settings.display_mode = mode
+        else:
+            modes = self._tab_display_modes()
+            modes[tab] = mode
+            self._save_tab_display_modes(modes)
+        self._apply_display_mode(mode)
         self._update_status_bar()
+
+    def _apply_display_mode(self, mode: DisplayMode) -> None:
+        self._display_actions[mode].setChecked(True)
+        self._proxy.set_display_mode(mode)
 
     def _set_history_mode(self, mode: HistoryMode) -> None:
         self.settings.history_mode = mode

@@ -114,6 +114,9 @@ class Settings:
     #: The overview's host tabs, one name a line; a tab shows the hosts whose
     #: group is its name.
     host_tabs: str = ""
+    #: Each tab's own All / Online / Offline filter, one "MODE<tab>name" a
+    #: line; a tab not listed shows all its hosts. display_mode is All hosts'.
+    tab_display_modes: str = ""
 
     # -- add hosts dialog ----------------------------------------------------
     #: What was last entered in Add Hosts, offered again next time it opens.

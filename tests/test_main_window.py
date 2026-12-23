@@ -927,6 +927,29 @@ def test_quick_adding_a_listed_host_in_a_tab_moves_it_there(window, monkeypatch)
     assert window.quick_add_hosts("10.0.0.1") == (0, "")  # already in this tab
 
 
+def test_each_tab_keeps_its_own_status_filter(window):
+    from NetInfoView.settings import DisplayMode
+
+    window.add_host_tab("Lab")
+    window._set_display_mode(DisplayMode.FAILED)
+    window.add_host_tab("Core")
+    assert window._proxy.display_mode is DisplayMode.ALL  # a new tab shows all
+    window._set_display_mode(DisplayMode.SUCCEEDED)
+    window.show_host_tab(None)
+    assert window._proxy.display_mode is DisplayMode.ALL  # All hosts' own
+    window.show_host_tab("Lab")
+    assert window._proxy.display_mode is DisplayMode.FAILED
+    assert window._dashboard.filter_buttons[DisplayMode.FAILED].isChecked()
+    window.rename_host_tab("Lab", "Branch")
+    window.show_host_tab("Core")
+    window.show_host_tab("Branch")
+    assert window._proxy.display_mode is DisplayMode.FAILED  # kept through a rename
+    window.remove_host_tab("Branch")
+    assert "Branch" not in window.settings.tab_display_modes  # gone with its tab
+    window.show_host_tab("Core")
+    assert window._proxy.display_mode is DisplayMode.SUCCEEDED
+
+
 def test_a_loaded_host_list_does_not_join_the_open_tab(window, monkeypatch, tmp_path):
     from NetInfoView.ui import main_window
 
