@@ -5,6 +5,7 @@ as switches by name or model are what's returned. Read-only."""
 from __future__ import annotations
 
 import ipaddress
+import math
 import random
 import socket
 import time
@@ -47,7 +48,7 @@ class Found:
     descr: str
     object_id: bytes
     services: int
-    started: float  # by time.monotonic(), from its uptime
+    started: float  # by time.monotonic(), from its uptime; NaN if that's no uptime
 
 
 def network_of(ip: str, networks: list[str], most: int) -> ipaddress.IPv4Network | None:
@@ -106,14 +107,15 @@ def scan(addresses: list[str], communities: list[str],
                 request_id = _request_id(message)
                 ip = asked.get(request_id)
                 answer = snmp_test.parse_response(message, request_id) if ip else None
-            except (ValueError, IndexError):
+                if answer is None or answer[0] or ip in found:
+                    continue
+                cells = {oid: (tag, raw) for oid, tag, raw in answer[1]}
+                uptime = _int(cells.get(SYS_UPTIME))
+                found[ip] = Found(ip, _text(cells.get(SYS_NAME)), _text(cells.get(SYS_DESCR)),
+                                  cells.get(SYS_OBJECT_ID, (0, b""))[1], _int(cells.get(SYS_SERVICES)),
+                                  time.monotonic() - uptime / 100 if 0 <= uptime < 1 << 32 else math.nan)
+            except (ValueError, IndexError):  # garbled: the others still count
                 continue
-            if answer is None or answer[0] or ip in found:
-                continue
-            cells = {oid: (tag, raw) for oid, tag, raw in answer[1]}
-            found[ip] = Found(ip, _text(cells.get(SYS_NAME)), _text(cells.get(SYS_DESCR)),
-                              cells.get(SYS_OBJECT_ID, (0, b""))[1], _int(cells.get(SYS_SERVICES)),
-                              time.monotonic() - _int(cells.get(SYS_UPTIME)) / 100)
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         for _ in range(ROUNDS):
@@ -141,5 +143,5 @@ def scan(addresses: list[str], communities: list[str],
 def _request_id(message: bytes) -> int:
     _, start, end = ber.read(message)
     _, _, (_, pdu_start, pdu_end) = list(ber.children(message, start, end))[:3]
-    _, id_start, id_end = next(iter(ber.children(message, pdu_start, pdu_end)))
+    _, id_start, id_end = list(ber.children(message, pdu_start, pdu_end))[0]
     return ber.decode_int(message, id_start, id_end)

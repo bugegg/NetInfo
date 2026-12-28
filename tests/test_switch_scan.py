@@ -3,6 +3,8 @@ Topology window from one."""
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from PyQt6.QtCore import QObject, pyqtSignal
 from test_main_window import qapp, window  # noqa: F401
@@ -183,3 +185,128 @@ def test_an_access_point_found_by_scanning_isnt_a_switch(scan_window):
     w._clicked(ap)
     assert "Access point" in w.detail.text() and "Not read" not in w.detail.text()
     assert w.open_button.isHidden()
+
+
+def test_a_garbled_answer_doesnt_end_the_scan(agent):  # noqa: F811
+    """One device answering nonsense (here an empty PDU) isn't the others' fault."""
+    import socket
+    import threading
+
+    from NetInfoView.ping import ber
+    odd = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    odd.bind(("127.0.0.1", 0))
+    odd.settimeout(5)
+    real = socket.socket.sendto
+    nonsense = ber.encode(ber.SEQUENCE, ber.encode_int(1) + ber.encode(ber.OCTET_STRING, b"x")
+                          + ber.encode(0xA2, b""))
+
+    class Socket(socket.socket):
+        def sendto(self, data, to):  # the odd one's address: its own port
+            return real(self, data, odd.getsockname() if to[0] == "127.0.0.9" else to)
+
+    def answer():
+        _, peer = odd.recvfrom(65535)
+        real(odd, nonsense, peer)
+    thread = threading.Thread(target=answer, daemon=True)
+    thread.start()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ss.socket, "socket", Socket)
+        found = ss.scan(["127.0.0.9", "127.0.0.1"], ["s3cret"], port=agent["port"], wait=0.3)
+    thread.join(5)
+    odd.close()
+    assert not thread.is_alive() and [f.ip for f in found] == ["127.0.0.1"]
+
+
+@pytest.mark.parametrize("tag, uptime", [
+    (0x43, b"\x7f" * 200), (4, b"up 200 days, " * 12), (2, b"\x80" + b"\0" * 130), (2, b"\xff")])
+def test_an_uptime_that_isnt_one_doesnt_end_the_scan(agent, tag, uptime):  # noqa: F811
+    """Its switch is found all the same, and isn't taken for another's address."""
+    agent["mib"][ss.SYS_UPTIME] = (tag, uptime)
+    (found,) = ss.scan(["127.0.0.1"], ["s3cret"], port=agent["port"], wait=0.2)
+    assert found.ip == "127.0.0.1" and found.started != found.started
+    assert ss.one_address_each([found, found], set()) == [found, found]
+
+
+def test_only_networks_not_typed_count_against_the_most_scanned(scan_window, monkeypatch):
+    from NetInfoView.ui import topology_window as tw
+    monkeypatch.setattr(tw, "MAX_AUTO_SCAN", 300)
+    w = scan_window
+    w.host.setText("10.0.0.0/24")
+    w.start()
+    assert [len(asked) for asked in _FakeScan.asked] == [254, 254]
+    assert "not scanned" not in w.status.text() and "10.0.3.0/24" in w.status.toolTip()
+
+
+def test_a_network_whose_scan_was_stopped_is_scanned_again(scan_window):
+    w = scan_window
+    _FakeScan.hold = True
+    w.start()
+    first = _FakeScan.asked[0]
+    w.stop()
+    assert "Networks scanned" not in w.status.toolTip()
+    _FakeScan.hold = False
+    w.read_also("10.0.0.9")
+    assert set(first) <= set(_FakeScan.asked[1])
+    assert "Networks scanned" in w.status.toolTip() and not w.busy
+
+
+def test_a_switch_whose_read_was_stopped_is_read_when_scanned(scan_window, monkeypatch):
+    from test_topology import _switch
+    answer = _FakeRead.start
+    monkeypatch.setattr(_FakeRead, "start", lambda self: answer(self) if self.ip == "10.0.0.1"
+                        else _FakeRead.started.append(self.ip))
+    w = scan_window
+    w.start()
+    assert list(w._reading) == ["10.0.0.2"]
+    w.stop()
+    monkeypatch.setattr(_FakeRead, "start", answer)
+    _FakeRead.INFOS["10.0.0.9"] = _switch("10.0.0.9", "other", [])
+    w.read_also("10.0.0.9")
+    assert "10.0.0.2" in w.infos
+
+
+@pytest.mark.parametrize("heard", [True, False])
+def test_switches_a_scan_found_are_read_after_a_stop(scan_window, monkeypatch, heard):
+    """Following on from one of them reads the rest, heard by it or not."""
+    if not heard:
+        _FakeRead.INFOS["10.0.0.1"].neighbors = []
+    answer = _FakeRead.start
+    monkeypatch.setattr(_FakeRead, "start", lambda self: _FakeRead.started.append(self.ip))
+    w = scan_window
+    w.host.setText("10.0.0.0/24")
+    w.start()
+    assert set(w._reading) == {"10.0.0.1", "10.0.0.2"}
+    w.stop()
+    monkeypatch.setattr(_FakeRead, "start", answer)
+    w.read_also("10.0.0.1")
+    assert set(w.infos) == {"10.0.0.1", "10.0.0.2"} and not w.busy
+
+
+def test_only_the_one_picked_is_read_after_a_stop_without_following(scan_window, monkeypatch):
+    answer = _FakeRead.start
+    monkeypatch.setattr(_FakeRead, "start", lambda self: None)
+    w = scan_window
+    w.follow.setChecked(False)
+    w.host.setText("10.0.0.0/24")
+    w.start()
+    w.stop()
+    monkeypatch.setattr(_FakeRead, "start", answer)
+    w.read_also("10.0.0.1")
+    assert set(w.infos) == {"10.0.0.1"} and not w.busy
+
+
+def test_a_switch_left_by_a_stop_isnt_read_by_another_address_too(scan_window, monkeypatch):
+    """The one picked is silent, so its network is scanned before the ones
+    left are read; that finds both addresses of one of those."""
+    answer = _FakeRead.start
+    monkeypatch.setattr(_FakeRead, "start", lambda self: _FakeRead.started.append(self.ip))
+    _FakeScan.ANSWERS = [_found("10.0.0.2", "acc1", services=2), _found("10.0.0.20", "acc1", services=2)]
+    _FakeRead.INFOS["10.0.0.20"] = replace(_FakeRead.INFOS["10.0.0.2"], ip="10.0.0.20")
+    w = scan_window
+    w.host.setText("10.0.0.20")
+    w.start()
+    w.stop()
+    monkeypatch.setattr(_FakeRead, "start", answer)
+    _FakeRead.started = []
+    w.read_also("10.0.0.99")
+    assert _FakeRead.started == ["10.0.0.99", "10.0.0.20", "10.0.0.1"]  # the last heard by it

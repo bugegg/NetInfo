@@ -129,7 +129,7 @@ def test_sweep_fills_macs_the_local_arp_table_lacks(monkeypatch):
     monkeypatch.setattr(device_info.netbios, "lookup_mac", lambda ip: "")
     calls = []
 
-    def fake_lookup_many(ips, routers, community):
+    def fake_lookup_many(ips, routers, community, **_):
         calls.append((ips, routers, community))
         return {"192.168.104.11": "00:50:56:A6:6C:0D"}
 
@@ -177,7 +177,7 @@ def test_sweep_auto_tries_configured_routers_then_usual_gateways(monkeypatch):
     monkeypatch.setattr(device_info.arp, "lookup", lambda ip: "")
     calls = []
     monkeypatch.setattr(device_info.snmp_arp, "lookup_many",
-                        lambda ips, routers, community: calls.append(routers) or {})
+                        lambda ips, routers, community, **_: calls.append(routers) or {})
 
     class VendorDB:
         def lookup(self, mac):

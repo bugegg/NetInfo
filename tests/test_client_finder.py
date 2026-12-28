@@ -68,7 +68,7 @@ def test_find_reads_again_only_when_not_in_the_known_tables(monkeypatch):
     monkeypatch.setattr(cf.arp, "find_ip", lambda macs: "")
     asked = []
     monkeypatch.setattr(cf.snmp_arp, "lookup_many",
-                        lambda ips, routers, community: asked.append(routers) or {"10.0.9.9": PC})
+                        lambda ips, routers, community, **_: asked.append(routers) or {"10.0.9.9": PC})
     switches = [SwitchInfo(CORE), SwitchInfo(ACCESS)]
     result = cf.find("", PC, switches, TOWARDS, known=_tables())
     assert not read and result.ip == "10.0.5.5" and result.spots[0].switch == ACCESS
@@ -146,7 +146,7 @@ def test_find_many_reads_the_switches_once(monkeypatch):
     monkeypatch.setattr(cf, "read_tables", lambda info, cancelled, **_: read.append(info.ip) or _tables()[info.ip])
     monkeypatch.setattr(cf, "_nudge", lambda ip: None)
     monkeypatch.setattr(cf.arp, "lookup", lambda ip, force_refresh=False: "")
-    monkeypatch.setattr(cf.snmp_arp, "lookup_many", lambda ips, routers, community: {"10.0.9.9": OTHER})
+    monkeypatch.setattr(cf.snmp_arp, "lookup_many", lambda ips, routers, community, **_: {"10.0.9.9": OTHER})
     results = cf.find_many(["10.0.5.5", "10.0.9.9", "10.0.9.8"],
                            [SwitchInfo(CORE), SwitchInfo(ACCESS)], TOWARDS)
     assert sorted(read) == [CORE, ACCESS]
@@ -289,7 +289,7 @@ def test_find_from_the_core_reads_only_the_way_down(monkeypatch):
     monkeypatch.setattr(cf, "read_tables", read_tables)
     monkeypatch.setattr(cf, "_nudge", lambda ip: None)
     monkeypatch.setattr(cf.arp, "lookup", lambda ip, force_refresh=False: "")
-    monkeypatch.setattr(cf.snmp_arp, "lookup_many", lambda ips, routers, community: {})
+    monkeypatch.setattr(cf.snmp_arp, "lookup_many", lambda ips, routers, community, **_: {})
     switches = [SwitchInfo(CORE), SwitchInfo(ACCESS), SwitchInfo(far)]
     result = cf.find("10.0.5.5", "", switches, TOWARDS, start=[CORE])
     assert read == [(CORE, True), (ACCESS, False)]  # the ARP table only of the core
@@ -334,8 +334,107 @@ def test_find_many_from_the_core_reads_only_the_ways_down(monkeypatch):
     monkeypatch.setattr(cf, "read_tables", read_tables)
     monkeypatch.setattr(cf, "_nudge", lambda ip: None)
     monkeypatch.setattr(cf.arp, "lookup", lambda ip, force_refresh=False: "")
-    monkeypatch.setattr(cf.snmp_arp, "lookup_many", lambda ips, routers, community: {"10.0.9.9": OTHER})
+    monkeypatch.setattr(cf.snmp_arp, "lookup_many", lambda ips, routers, community, **_: {"10.0.9.9": OTHER})
     results = cf.find_many(["10.0.5.5", "10.0.9.9"], [SwitchInfo(ip) for ip in (CORE, ACCESS, far)],
                            TOWARDS, start=[CORE])
     assert read == [(CORE, True), (ACCESS, False)]
     assert results["10.0.5.5"].spots[0].port == "Gi0/7" and results["10.0.9.9"].mac == OTHER
+
+
+@pytest.mark.parametrize("many", [False, True])
+def test_a_search_called_off_asks_no_more_routers(monkeypatch, many):
+    """Each one that doesn't answer takes seconds: Stop mustn't wait for all."""
+    asked = []
+    monkeypatch.setattr(cf, "read_tables", lambda info, cancelled, **_: cf.ClientTables())
+    monkeypatch.setattr(cf, "_nudge", lambda ip: None)
+    monkeypatch.setattr(cf.arp, "lookup", lambda ip, force_refresh=False: "")
+    monkeypatch.setattr(cf.snmp_arp, "table", lambda router, name: asked.append(router) or {})
+    options = {"guess_routers": True, "community": "a,b", "cancelled": lambda: bool(asked)}
+    with pytest.raises(sp.Cancelled):
+        if many:
+            cf.find_many(["10.0.1.5", "10.0.2.5"], [SwitchInfo(CORE)], {}, **options)
+        else:
+            cf.find("10.0.1.5", "", [SwitchInfo(CORE)], {}, **options)
+    assert asked == ["10.0.1.254"]
+
+
+def test_a_switch_read_later_that_hears_a_placed_device_moves_it(ap_window):
+    w = ap_window
+    w.start()
+    ap, acc = "sw:10.0.0.71", f"sw:{ACCESS}"
+    assert w.view.topology.neighbors(ap) == [acc]
+    # Between them, and it hears every access point.
+    info = _FakeRead.INFOS["10.0.0.3"] = SwitchInfo("10.0.0.3", name="mid", model="WS-C2960X")
+    info.neighbors = [sp.Neighbor(n, f"Gi0/{n}", f"ap{n}", "", ip, "", "LLDP")
+                      for n, ip in enumerate(AP_MACS, 1)]
+    info.neighbors.append(sp.Neighbor(9, "Gi0/9", "acc1", "Gi0/11", ACCESS, "", "LLDP"))
+    w.read_also("10.0.0.3")
+    assert w.view.topology.neighbors(ap) == ["sw:10.0.0.3"]
+    assert not any(edge.by_mac for edge in w.view.topology.edges)
+
+
+@pytest.mark.parametrize("name, platform, chassis, read", [
+    *((*sent, False, read) for read in (2, 3) for sent in (
+        ("Ruijie", ""), ("Ruijie", "Ruijie"), ("Ruijie", "RG-RAP2200(E)"), ("AP", ""))),
+    # With one read, only their LLDP IDs say there are several.
+    *((name, "Ruijie", True, read) for read in (1, 2, 3) for name in ("Ruijie", "AP"))])
+def test_window_access_points_of_one_name_each_on_its_port(ap_window, name, platform, chassis, read):
+    """Three send the same over LLDP; those that didn't answer are apart."""
+    acc = _FakeRead.INFOS[ACCESS]
+    acc.neighbors = [n for n in acc.neighbors if n.if_index not in (11, 12, 13)] + [
+        sp.Neighbor(i, f"Gi0/{i}", name, "eth0", "10.44.77.254", platform, "LLDP", f"c{i}" if chassis else "")
+        for i in (11, 12, 13)]
+    for n in range(read + 1, 4):
+        del _FakeRead.INFOS[f"10.0.0.7{n}"]
+    w = ap_window
+    w.start()
+    me = f"sw:{ACCESS}"
+    ports = {e.b if e.a == me else e.a: [k.a_port if e.a == me else k.b_port for k in e.links]
+             for e in w.view.topology.edges if me in (e.a, e.b)}
+    for n in (1, 2, 3):
+        apart = f"n:{name.lower()}@" + (f"c1{n}" if chassis else f"{ACCESS}/1{n}")
+        assert ports[f"sw:10.0.0.7{n}" if n <= read else apart] == [f"Gi0/1{n}"]
+    assert not any(e.by_mac for e in w.view.topology.edges)
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_an_access_point_read_later_is_placed(ap_window, stopped):
+    """One that didn't answer at first; also when tracing the rest was stopped."""
+    w = ap_window
+    info = _FakeRead.INFOS.pop("10.0.0.71")
+    _FakeFindMany.hold = stopped
+    w.start()
+    assert "10.0.0.71" in w.failed and w.busy == stopped
+    if stopped:
+        w.stop()
+        _FakeFindMany.hold = False
+    _FakeRead.INFOS["10.0.0.71"] = info
+    w.read_also("10.0.0.71")
+    assert len(_FakeFindMany.calls) == 2
+    assert w.view.topology.neighbors("sw:10.0.0.71") == [f"sw:{ACCESS}"]
+
+
+def test_an_access_point_of_a_shared_name_on_two_ports_is_one_device(ap_window):
+    """Its MAC is learned on one of them; the other sends the same LLDP ID."""
+    _FakeRead.INFOS[ACCESS].neighbors = [
+        sp.Neighbor(n, f"Gi0/{n}", "Ruijie", "eth0", "10.44.77.254", "", "LLDP", chassis)
+        for n, chassis in ((11, "cA"), (5, "cA"), (12, "cB"))]
+    w = ap_window
+    w.host.setText(f"{CORE}, {ACCESS}, 10.0.0.71, 10.0.0.72")
+    w.start()
+    topo = w.view.topology
+    (edge,) = [e for e in topo.edges if "sw:10.0.0.71" in (e.a, e.b)]
+    assert len(edge.links) == 2 and not [n for n in topo.nodes if n.startswith("n:ruijie")]
+
+
+@pytest.mark.parametrize("chassis", ["", "c"])
+def test_an_access_point_on_two_ports_is_one_device(ap_window, chassis):
+    """Its MAC is learned on one of them; no other one has its name."""
+    _FakeRead.INFOS[ACCESS].neighbors = [
+        sp.Neighbor(n, f"Gi0/{n}", "AP-LOBBY", f"eth{n}", "10.44.77.254", "", "LLDP", chassis) for n in (11, 5)]
+    w = ap_window
+    w.host.setText(f"{CORE}, {ACCESS}, 10.0.0.71")
+    w.start()
+    topo = w.view.topology
+    (edge,) = [e for e in topo.edges if "sw:10.0.0.71" in (e.a, e.b)]
+    assert len(edge.links) == 2 and "n:ap-lobby" not in {n.split("@")[0] for n in topo.nodes}

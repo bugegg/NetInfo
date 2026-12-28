@@ -28,6 +28,7 @@ VERSIONS = (("Auto (v2c, then v1)", None), ("v2c", snmp_test.VERSION_2C), ("v1",
 
 
 class SnmpTestThread(QThread):
+    TASK = "SNMP Test"
     done = pyqtSignal(object)  # snmp_test.SnmpResult
 
     def __init__(self, ip: str, community: str, version: int | None) -> None:

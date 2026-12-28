@@ -164,8 +164,9 @@ class Toolbar(QFrame):
 
 
 class _Row(QWidget):
-    """The links to one neighbour: this device's name, a line with both
-    ports for each link, and the neighbour's name; the names only once."""
+    """The links to one neighbour: this device's name (if `own` is
+    given), a line with both ports for each link, and the neighbour's name;
+    the names only once."""
     clicked = pyqtSignal()
 
     def __init__(self, name: str, ports: list[tuple[str, str]], own: str, tip: str) -> None:
@@ -210,6 +211,9 @@ class _Row(QWidget):
             own_w = min(own_w, max(rest / 2, rest - name_w))
             name_w = rest - own_w
         gap = least + max(0.0, rest - own_w - name_w) / 2
+        if not self.own:  # the ports first, and the name in all that's left
+            own_w, gap = -14.0, 14.0
+            name_w = room.width() - mine_w - arrow_w - port_w - gap
         ink, muted = QColor(c["ink"]), QColor(c["muted"])
         left, right, center = (Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignRight,
                                Qt.AlignmentFlag.AlignHCenter)
@@ -225,7 +229,8 @@ class _Row(QWidget):
             painter.drawText(QRectF(x, y, width, height), int(align | Qt.AlignmentFlag.AlignVCenter),
                              QFontMetricsF(text_font).elidedText(text, elide, width))
         mine_x = room.left() + own_w + gap
-        write(self.own, room.left(), own_w, font, ink, left, end)
+        if self.own:
+            write(self.own, room.left(), own_w, font, ink, left, end)
         for row, (mine, theirs) in enumerate(self.ports):
             write(mine, mine_x, mine_w, port_font, ink, right, middle, row)
             write("↔", mine_x + mine_w, arrow_w, port_font, muted, center, end, row)
@@ -239,8 +244,11 @@ class NeighborList(QWidget):
 
     picked = pyqtSignal(str)  # node id
 
-    def __init__(self) -> None:
+    def __init__(self, show_own: bool = True) -> None:
         super().__init__()
+        #: Whether the rows start with the name of the device they're of;
+        #: the tooltips always do.
+        self._show_own = show_own
         self.colors: dict[str, str] = {}
         #: (node id, its name, this end's port, the other end's).
         self.links: list[tuple[str, str, str, str]] = []
@@ -288,7 +296,7 @@ class NeighborList(QWidget):
         rows.setSpacing(0)
         node_id, name = links[0][:2]
         ports = [(mine or "?", theirs or "?") for _, _, mine, theirs in links]
-        row = _Row(name, ports, own, "\n".join(f"{own} {mine} ↔ {theirs} {name}".strip()
+        row = _Row(name, ports, own if self._show_own else "", "\n".join(f"{own} {mine} ↔ {theirs} {name}".strip()
                                                for mine, theirs in ports))
         row.colors.update({k: v for k, v in self.colors.items() if k in row.colors})
         row.clicked.connect(lambda: self.picked.emit(node_id))

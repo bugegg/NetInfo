@@ -10,9 +10,9 @@ from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt
 
 from ..ping.result import PingResult, PingStatus
 from ..settings import HistoryMode
-from .columns import format_ms, format_timestamp
+from .columns import format_timestamp
 
-HISTORY_HEADERS = ("Ping Time", "Host Name", "IP Address", "Status", "Ping Time (ms)", "TTL")
+HISTORY_HEADERS = ("Ping Time", "Host Name", "IP Address", "Status", "Bytes", "Seq", "TTL", "Ping Time (ms)")
 
 
 @dataclass(slots=True)
@@ -26,6 +26,12 @@ class HistoryRecord:
     #: The HostEntry this record belongs to, so the lower pane can be
     #: filtered down to whatever is selected in the main grid.
     key: int = 0
+    bytes: int | None = None
+    seq: int | None = None
+
+
+def _number(value: int | None) -> str:
+    return "" if value is None else str(value)
 
 
 def _cell(record: HistoryRecord, column: int) -> str:
@@ -34,8 +40,11 @@ def _cell(record: HistoryRecord, column: int) -> str:
         record.host,
         record.ip,
         record.status.value,
-        format_ms(record.rtt_ms),
-        "" if record.ttl is None else str(record.ttl),
+        _number(record.bytes),
+        _number(record.seq),
+        _number(record.ttl),
+        # As ping prints it; the grid's own columns round to whole ones.
+        "" if record.rtt_ms is None else f"{record.rtt_ms:.3f}",
     )[column]
 
 

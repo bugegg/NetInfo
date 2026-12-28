@@ -195,6 +195,7 @@ def from_thread(slot):
 
 
 class SpeedTestThread(QThread):
+    TASK = "Speed Test"
     phase = pyqtSignal(str)
     sample = pyqtSignal(str, float, float)  # phase, seconds, Mbps
     progress = pyqtSignal(object)           # SpeedResult so far, after each phase
@@ -216,6 +217,8 @@ class SpeedTestThread(QThread):
 
 class ServerListThread(QThread):
     """Every server, each with how near it is."""
+
+    TASK = "Speed Test servers"
     loaded = pyqtSignal(object)  # list[(ServerSpec, ms | None)]
     #: The servers reached so far, ranked, while the rest are still timed.
     partial = pyqtSignal(object)
@@ -255,6 +258,8 @@ class DeviceThread(QThread):
     """This machine's own link (ping/device_link.py), read again and again
     while the window is open, so the Wi-Fi rate, signal and band stay live
     (and a switch between Wi-Fi and Ethernet shows up)."""
+
+    TASK = "Speed Test device info"
     found = pyqtSignal(object)  # DeviceLink, each time it's read
 
     #: Pause between reads. macOS's system_profiler itself takes ~5 s, so a
@@ -283,6 +288,8 @@ class DeviceThread(QThread):
 
 class ProviderThread(QThread):
     """Whether the Internet is reachable, and who provides it."""
+
+    TASK = "Internet provider lookup"
     found = pyqtSignal(bool, object)  # online, Provider | None
 
     def stop(self) -> None:

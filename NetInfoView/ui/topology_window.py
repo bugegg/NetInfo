@@ -204,7 +204,7 @@ class TopologyWindow(QWidget):
         self._searched_all = True
         #: Looking for the ports of the devices LLDP / CDP doesn't link, by
         #: their MAC addresses: which ones, those found, and the switches
-        #: last looked on.
+        #: last looked on, with the devices looked for.
         self._placing: ClientsFindThread | None = None
         self._unlinked: list[str] = []
         self._placed: dict[str, Placed] = {}
@@ -216,6 +216,8 @@ class TopologyWindow(QWidget):
         self._queue: list[str] = []
         self._reading: dict[str, SwitchPanelThread] = {}
         self._asked: set[str] = set()
+        #: Those Stop called off: read when it's followed on from a switch.
+        self._stopped: list[str] = []
         #: Looking for the switches in the subnets typed: what was typed, the
         #: addresses typed on their own, and the names of the switches found.
         self._scanning: SwitchScanThread | None = None
@@ -226,6 +228,10 @@ class TopologyWindow(QWidget):
         #: Every address scanned, whatever answered, and the networks: those
         #: scanned by themselves, and those left out for MAX_AUTO_SCAN.
         self._scanned: set[str] = set()
+        self._auto_scanned = 0  # how many of them weren't typed
+        #: What the scan under way asks, and the networks that is if not typed.
+        self._scan_asks: list[str] = []
+        self._scan_nets: list[str] = []
         self._answered: dict[str, switch_scan.Found] = {}
         self._networks: list[str] = []
         self._networks_left: list[str] = []
@@ -267,7 +273,8 @@ class TopologyWindow(QWidget):
         self.community.edit.returnPressed.connect(self.start)
         #: Edited by the user since the last Discover.
         self._community_changed = False
-        self._hosts_changed = False
+        #: The switches as last typed, not those that came from the grid.
+        self._typed_hosts: str | None = None
         self.community.edited.connect(lambda: setattr(self, "_community_changed", True))
         self.follow = Toggle("Follow neighbor switches")
         self.follow.setChecked(True)
@@ -442,7 +449,7 @@ class TopologyWindow(QWidget):
         self.detail.linkActivated.connect(self._search_all)
         self.neighbors_title = QLabel()
         self.neighbors_title.setObjectName("section")
-        self.neighbors = NeighborList()
+        self.neighbors = NeighborList(show_own=False)
         #: A link clicked: its ports, as a device's neighbours are shown.
         self.link_card = NeighborList()
         self.link_card.picked.connect(lambda n: self._picked(self.view.topology.nodes[n])
@@ -578,15 +585,15 @@ class TopologyWindow(QWidget):
             changed.connect(lambda *_: self._remember_timer.start())
 
     def _hosts_edited(self) -> None:
-        self._hosts_changed = True
+        self._typed_hosts = self.host.text().strip()
         self._remember_timer.start()
 
     def _remember(self) -> None:
         self._remember_timer.stop()
         saved = self._settings
         if hasattr(saved, "topology_hosts"):
-            if self._hosts_changed:  # not those that came from the grid
-                saved.topology_hosts = self.host.text().strip()
+            if self._typed_hosts is not None:
+                saved.topology_hosts = self._typed_hosts
             saved.topology_limit = self.max_switches.value()
             saved.topology_follow = self.follow.isChecked()
             saved.topology_groups = self.group_button.isChecked()
@@ -866,6 +873,7 @@ class TopologyWindow(QWidget):
         self.infos.clear()
         self.failed.clear()
         self._asked.clear()
+        self._stopped.clear()
         self.view.skipped.clear()
         self.view.max_level = None
         self.view.opened.clear()
@@ -873,6 +881,7 @@ class TopologyWindow(QWidget):
         self._scan_error = ""
         self._scan_names.clear()
         self._scanned.clear()
+        self._auto_scanned = 0
         self._answered.clear()
         self._networks.clear()
         self._networks_left.clear()
@@ -887,9 +896,9 @@ class TopologyWindow(QWidget):
         self._redraw()
         self._pump()
 
-    def _scan(self, addresses: list[str], text: str) -> None:
+    def _scan(self, addresses: list[str], text: str, networks: list[str] | None = None) -> None:
         self._scan_text = text
-        self._scanned.update(addresses)
+        self._scan_asks, self._scan_nets = addresses, networks or []
         thread = self._scanning = track(SwitchScanThread(addresses, self._communities))
         thread.found.connect(self._scan_found)
         thread.failed.connect(self._scan_failed)
@@ -910,16 +919,15 @@ class TopologyWindow(QWidget):
             new = [ip for ip in map(str, network.hosts()) if ip not in self._scanned]
             if not new:
                 continue
-            if len(self._scanned) + len(addresses) + len(new) > MAX_AUTO_SCAN:
+            if self._auto_scanned + len(addresses) + len(new) > MAX_AUTO_SCAN:
                 self._networks_left.append(str(network))
                 continue
             addresses += new
             names.append(str(network))
         if not addresses:
             return False
-        self._networks += names
         self._scan(list(dict.fromkeys(addresses)),
-                   ", ".join(names) if len(names) <= 2 else f"{len(names)} networks")
+                   ", ".join(names) if len(names) <= 2 else f"{len(names)} networks", names)
         return True
 
     def _scan_found(self, answered: list[switch_scan.Found]) -> None:
@@ -927,7 +935,7 @@ class TopologyWindow(QWidget):
         but not again one read by another of its addresses."""
         self._answered.update((f.ip, f) for f in answered)
         answered = list(self._answered.values())
-        typed = set(self._scan_hosts) | self._asked
+        typed = set(self._scan_hosts) | self._asked | set(self._stopped)
         found = switch_scan.one_address_each(
             [f for f in answered if f.ip in typed or switch_scan.is_switch(f, neighbor_kind)], typed)
         self._scan_names |= {short_name(f.name) for f in found if f.name}
@@ -948,6 +956,11 @@ class TopologyWindow(QWidget):
         thread, self._scanning = self._scanning, None
         if thread is not None:
             retire(thread)
+        # Only now: one stopped part-way is scanned again.
+        self._scanned.update(self._scan_asks)
+        self._networks += self._scan_nets
+        if self._scan_nets:
+            self._auto_scanned += len(self._scan_asks)
         for ip in hosts:
             self._enqueue(ip)
         self._pump()
@@ -960,7 +973,10 @@ class TopologyWindow(QWidget):
             thread.failed.disconnect()
             thread.stop()
             retire(thread)
-            self._scan_error = "Stopped before any switch answered"
+        self._scan_error = "Stopped before any switch answered"
+        unread = [*self._reading, *self._queue]
+        self._stopped += unread
+        self._asked.difference_update(unread)
         placing, self._placing = self._placing, None
         if placing is not None:
             placing.found.disconnect()
@@ -978,9 +994,12 @@ class TopologyWindow(QWidget):
 
     def read_also(self, ip: str) -> None:
         """Read one more switch (a neighbour double-clicked), and follow on
-        from it if that's on."""
-        if ip in self._asked:
+        from it if that's on. One that didn't answer, or whose read was
+        stopped, is asked again."""
+        if ip in self.infos or ip in self._reading or ip in self._queue:
             return
+        self._asked.discard(ip)
+        self.failed.pop(ip, None)
         self._enqueue(ip, forced=True)
         self._pump()
 
@@ -1030,8 +1049,14 @@ class TopologyWindow(QWidget):
         def linked(node: Node) -> bool:
             near = topo.neighbors(node.id)
             return any(topo.nodes[n].kind in SWITCHES for n in near) if node.scanned else bool(near)
+        # One placed before that a switch read since hears: that's where it is.
+        stale = [ip for ip, spot in self._placed.items()
+                 if not spot.heard_as and linked(topo.nodes[f"sw:{ip}"])]
+        if stale:
+            self._placed = {ip: spot for ip, spot in self._placed.items() if ip not in stale}
+            self._redraw()
         alone = [ip for ip in self.infos if f"sw:{ip}" != root and not linked(topo.nodes[f"sw:{ip}"])]
-        looked_on = {info.ip for info in switches}
+        looked_on = {info.ip for info in switches} | set(alone)
         if not alone or looked_on <= self._placed_from:
             return False
         self._placed_from = looked_on
@@ -1106,7 +1131,11 @@ class TopologyWindow(QWidget):
         "" when there's none, or it's there with an address of its own."""
         heard = [n for n in self.infos[spot.switch].neighbors if n.if_index == spot.if_index]
         names = {short_name(n.name) for n in heard}
-        if len(names) != 1 or heard[0].name in ("", switch_ports.NO_NAME) or neighbor_kind(heard[0].name, heard[0].platform) != "ap":
+        if len(names) != 1 or heard[0].name in ("", switch_ports.NO_NAME):
+            return ""
+        # A Reyee one says only "Ruijie", which it's named itself.
+        kind = neighbor_kind(heard[0].name, heard[0].platform)
+        if kind != "ap" and (kind or names != {short_name(self.infos[result.ip].name)}):
             return ""
         fdb = result.tables[spot.switch].fdb
         here = {mac for (mac, _), if_index in fdb.items() if if_index == spot.if_index}
@@ -1128,7 +1157,11 @@ class TopologyWindow(QWidget):
         self._pump()
 
     def _follow(self, info: SwitchInfo) -> None:
-        """Queue the switches `info` hears that aren't read or asked for yet."""
+        """Queue the switches `info` hears that aren't read or asked for yet,
+        and first those a Stop left unread."""
+        for ip in self._stopped:
+            self._enqueue(ip)
+        self._stopped.clear()
         names = {short_name(i.name) for i in self.infos.values() if i.name} | self._scan_names
         for neighbor in info.neighbors:
             if not neighbor.ip or neighbor.ip in self._asked:
@@ -1198,8 +1231,6 @@ class TopologyWindow(QWidget):
             self.status.say(f"✗ {failed} didn't answer" if failed > 1 else f"✗ {tip}", "error", tip)
         elif self._scan_error:
             self.status.say(self._scan_error, "error" if self._scan_error.startswith("✗") else "idle")
-        elif self._asked:
-            self.status.say("Stopped before any switch answered", "idle")
         extra, switches = len(self.view.extra), len(self._switches())
         self.stats.setText("&nbsp;&nbsp; ".join(
             f"<b>{count}</b>&nbsp;{one if count == 1 else many}" for count, one, many in (

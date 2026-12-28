@@ -125,6 +125,10 @@ def resolve_all_ips(host: str) -> list[str]:
     return sorted({info[4][0] for info in infos})
 
 
+class _Stopped(Exception):
+    """The sweep was called off before this lookup's turn."""
+
+
 def resolve_batch(
     jobs: list[DeviceInfoJob],
     vendor_db,
@@ -133,6 +137,7 @@ def resolve_batch(
     snmp_community: str = "public",
     snmp_auto: bool = False,
     report: Callable[[list[DeviceInfoResult]], None] | None = None,
+    cancelled: Callable[[], bool] = lambda: False,
 ) -> list[DeviceInfoResult]:
     """Resolve device info for every job in the batch.
 
@@ -161,7 +166,18 @@ def resolve_batch(
     stage (MAC and vendor, which take milliseconds; names; ports), so the
     caller can show what's known without waiting for the slowest stage.
     Fields only ever go from empty to filled between reports.
+
+    Once ``cancelled()``, nothing more is asked: the lookups under way are
+    waited for, and what was found so far is returned. What was left out
+    isn't marked as looked up, so a later sweep asks for it.
     """
+    def unless_stopped(lookup: Callable) -> Callable:
+        def run(target: str):
+            if cancelled():
+                raise _Stopped
+            return lookup(target)
+        return run
+
     results: dict[int, DeviceInfoResult] = {}
     hostname_jobs: dict[int, str] = {}
     dns_name_jobs: dict[int, str] = {}
@@ -222,7 +238,12 @@ def resolve_batch(
         communities = [c.decode() for c in snmp.communities()]
 
         def serial_lookup(ip: str) -> tuple[str, str] | None:
-            return lookup_serial(ip, communities)
+            for community in communities:  # each takes 2 s of a silent host
+                if cancelled():
+                    raise _Stopped
+                if (found := lookup_serial(ip, [community])) is not None:
+                    return found
+            return None
 
         name_jobs += [(key, ip, "serial", serial_lookup) for key, ip in serial_jobs.items()]
     name_pool = None
@@ -230,14 +251,14 @@ def resolve_batch(
     if name_jobs:
         name_pool = ThreadPoolExecutor(max_workers=min(MAX_HOSTNAME_WORKERS, len(name_jobs)))
         future_to_job = {
-            name_pool.submit(lookup, ip): (key, field_name)
+            name_pool.submit(unless_stopped(lookup), ip): (key, field_name)
             for key, ip, field_name, lookup in name_jobs
         }
 
     # No ARP entry (on macOS 27, none at all: the app is handed an empty
     # table): ask the hosts on our own subnets for their MACs directly.
     missing = {job.key: job.ip for job in jobs if job.ip and not results[job.key].mac}
-    if missing:
+    if missing and not cancelled():
         found = arp_scan.scan(list(missing.values()))
         for key, ip in missing.items():
             results[key].mac = found.get(ip, "")
@@ -250,7 +271,8 @@ def resolve_batch(
             if snmp_auto:
                 routers += [gateway for gateway in snmp_arp.guess_gateways(list(missing.values()))
                             if gateway not in routers]
-            found = snmp_arp.lookup_many(list(missing.values()), routers, snmp_community)
+            found = snmp_arp.lookup_many(list(missing.values()), routers, snmp_community,
+                                         cancelled=cancelled)
             for key, ip in missing.items():
                 results[key].mac = found.get(ip, "")
             stage_done()
@@ -260,7 +282,7 @@ def resolve_batch(
     missing = {job.key: job.ip for job in jobs if job.ip and not results[job.key].mac}
     if missing:
         with ThreadPoolExecutor(max_workers=min(MAX_HOSTNAME_WORKERS, len(missing))) as pool:
-            future_to_key = {pool.submit(netbios.lookup_mac, ip): key
+            future_to_key = {pool.submit(unless_stopped(netbios.lookup_mac), ip): key
                              for key, ip in missing.items()}
             for future in as_completed(future_to_key):
                 try:
@@ -291,10 +313,13 @@ def resolve_batch(
                     progress()
         stage_done()
 
-    if port_jobs:
+    if port_jobs and not cancelled():
         tcp_ports = ports.tcp if ports is not None else None
         udp_ports = ports.udp if ports is not None else None
-        open_by_key = port_scan.scan_many(port_jobs, ports=tcp_ports, udp_ports=udp_ports)
+        open_by_key = port_scan.scan_many(port_jobs, ports=tcp_ports, udp_ports=udp_ports,
+                                          cancelled=cancelled)
+        if cancelled():  # not every port was tried
+            open_by_key = {}
         for key, open_ports in open_by_key.items():
             results[key].open_ports = open_ports
             results[key].device_type = port_scan.guess_device_type(open_ports)
@@ -304,13 +329,15 @@ def resolve_batch(
         worker_count = min(MAX_HOSTNAME_WORKERS, len(all_ips_jobs))
         with ThreadPoolExecutor(max_workers=worker_count) as pool:
             future_to_key = {
-                pool.submit(resolve_all_ips, host): key
+                pool.submit(unless_stopped(resolve_all_ips), host): key
                 for key, host in all_ips_jobs.items()
             }
             for future in as_completed(future_to_key):
                 key = future_to_key[future]
                 try:
                     results[key].all_ips = future.result()
+                except _Stopped:
+                    continue
                 except Exception:
                     results[key].all_ips = []
                 results[key].all_ips_looked_up = True

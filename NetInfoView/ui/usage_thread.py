@@ -9,6 +9,7 @@ from ..ping import usage
 
 
 class UsageThread(QThread):
+    TASK = "CPU / memory usage"
     #: (host key, usage.Usage or None when SNMP didn't answer), per host.
     result_ready = pyqtSignal(int, object)
 

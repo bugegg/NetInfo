@@ -68,6 +68,7 @@ def format_neighbor(neighbor: Neighbor, interface_label: str) -> str:
 
 
 class LldpCdpThread(QThread):
+    TASK = "LLDP / CDP"
     #: Each switch port as soon as it's heard.
     neighbor_found = pyqtSignal(object)
     #: (interface, message) for an interface that couldn't be listened on.

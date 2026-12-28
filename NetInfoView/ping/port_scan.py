@@ -12,6 +12,7 @@ still hint at what it is.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 import socket
@@ -180,8 +181,10 @@ def scan_many(
     ip_by_key: dict[int, str],
     ports: dict[int, str] | None = None,
     udp_ports: dict[int, str] | None = None,
+    cancelled: Callable[[], bool] = lambda: False,
 ) -> dict[int, list[int | str]]:
-    """Ports found open, per host, for every (key -> ip) given.
+    """Ports found open, per host, for every (key -> ip) given. Once
+    `cancelled()`, the ports not tried yet are left out.
 
     ``ports`` (TCP) defaults to the module-level STATIC_PORTS, looked up
     fresh on each call (rather than bound once at def time) so
@@ -207,12 +210,15 @@ def scan_many(
     if not tcp_jobs and not udp_jobs:
         return open_by_key
 
+    def check(probe: Callable[[str, int], bool], ip: str, port: int) -> bool:
+        return not cancelled() and probe(ip, port)
+
     with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(tcp_jobs) + len(udp_jobs))) as pool:
         future_to_job: dict = {}
         for key, ip, port in tcp_jobs:
-            future_to_job[pool.submit(_check_tcp_port, ip, port)] = (key, port)
+            future_to_job[pool.submit(check, _check_tcp_port, ip, port)] = (key, port)
         for key, ip, port in udp_jobs:
-            future_to_job[pool.submit(_check_udp_port, ip, port)] = (key, f"{port}/udp")
+            future_to_job[pool.submit(check, _check_udp_port, ip, port)] = (key, f"{port}/udp")
         for future in as_completed(future_to_job):
             key, result_port = future_to_job[future]
             try:

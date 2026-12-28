@@ -180,6 +180,8 @@ def decode_logo(data: bytes | None) -> QPixmap | None:
 
 class LogoThread(QThread):
     """Fetches logos, several sites at once."""
+
+    TASK = "Provider logos"
     got = pyqtSignal(str, object)  # domain, bytes | None
 
     def __init__(self, domains: list[str]) -> None:

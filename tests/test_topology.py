@@ -1401,7 +1401,7 @@ def test_neighbor_rows_show_both_ports(topology_window):
     w._clicked(w.view.topology.nodes["sw:10.0.0.2"])
     row = next(r for r in w.neighbors._rows if r._name == "core")
     assert row.ports == [("Gi0/49", "Gi1/0/2")] and row.height() == 28
-    assert row.own == "acc1" and row.toolTip() == "acc1 Gi0/49 ↔ Gi1/0/2 core"
+    assert row.own == "" and row.toolTip() == "acc1 Gi0/49 ↔ Gi1/0/2 core"
     w.neighbors.resize(250, w.neighbors.sizeHint().height())
     w.neighbors.grab()  # draws
 
@@ -1515,3 +1515,315 @@ def test_devices_and_links_export_as_csv(topology_window, tmp_path, monkeypatch)
     w.resize(1245, 780)
     w.show()
     w.grab()  # draws
+
+
+@pytest.mark.parametrize("name", ["Ruijie", "AP"])
+def test_placed_access_points_of_one_name_keep_their_own_ports(name):
+    core = _switch("10.0.0.1", "core", [
+        Neighbor(n, f"Gi0/{n}", name, "eth0", "10.44.77.254", "", "LLDP") for n in (1, 2)],
+        ports=[(1, "Gi0/1"), (2, "Gi0/2")])
+    aps = [SwitchInfo(f"10.0.0.7{n}", name="Ruijie", model="RG-RAP2200(E)") for n in (1, 2)]
+    placed = {f"10.0.0.7{n}": tv.Placed("10.0.0.1", n, name) for n in (1, 2)}
+    topo = tv.build_topology([core, *aps], neighbor_kind, placed)
+    ports = {edge.b: [link.a_port for link in edge.links] for edge in topo.edges}
+    assert ports == {"sw:10.0.0.71": ["Gi0/1"], "sw:10.0.0.72": ["Gi0/2"]}
+
+
+def test_a_switch_that_didnt_answer_can_be_read_again(topology_window):
+    w = topology_window
+    access = _FakeRead.INFOS.pop("10.0.0.2")
+    w.start()
+    assert "1 didn't answer" in w.status.text()
+    w._clicked(w.view.topology.nodes["n:acc1"])
+    assert w.open_button.text() == "Read this switch"
+    _FakeRead.INFOS["10.0.0.2"] = access  # it's back
+    w.open_button.click()
+    assert _FakeRead.started == ["10.0.0.1", "10.0.0.2", "10.0.0.2"]
+    assert "10.0.0.2" in w.infos and not w.failed and "didn't answer" not in w.status.text()
+    w.read_also("10.0.0.2")  # read: not again
+    assert len(_FakeRead.started) == 3
+
+
+def test_hosts_from_the_grid_dont_replace_the_ones_typed_before(topology_window, monkeypatch):
+    from PyQt6.QtTest import QTest
+
+    from NetInfoView.settings import Settings
+    from NetInfoView.ui import topology_window as tw
+    monkeypatch.setattr(Settings, "save", lambda self: None)
+    settings = Settings()
+    w = tw.TopologyWindow("", ["public"], settings=settings)
+    QTest.keyClicks(w.host, "10.0.0.0/24")
+    w.host.setText("10.9.9.9")  # opened again from the grid, as MainWindow.topology does
+    w.group_button.click()
+    w.close()
+    assert settings.topology_hosts == "10.0.0.0/24"
+
+
+def _ports_of(topo, node_id):
+    """{what it's linked to: its own ports}"""
+    return {e.b if e.a == node_id else e.a: sorted(k.a_port if e.a == node_id else k.b_port for k in e.links)
+            for e in topo.edges if node_id in (e.a, e.b)}
+
+
+@pytest.mark.parametrize("read", [2, 3])
+def test_a_port_that_may_be_any_of_one_name_is_a_device_of_its_own(read):
+    """Three access points of one name, two of them placed: the third port
+    isn't theirs, whether the third was read or didn't answer."""
+    core = _switch("10.0.0.1", "core", [
+        Neighbor(n, f"Gi0/{n}", "Ruijie", "eth0", "10.44.77.254", "", "LLDP") for n in (1, 2, 3)],
+        ports=[(n, f"Gi0/{n}") for n in (1, 2, 3)])
+    aps = [SwitchInfo(f"10.0.0.7{n}", name="Ruijie", model="RG-RAP2200(E)") for n in range(1, read + 1)]
+    placed = {f"10.0.0.7{n}": tv.Placed("10.0.0.1", n, "Ruijie") for n in (1, 2)}
+    topo = tv.build_topology([core, *aps], neighbor_kind, placed)
+    assert _ports_of(topo, "sw:10.0.0.1") == {
+        "sw:10.0.0.71": ["Gi0/1"], "sw:10.0.0.72": ["Gi0/2"], "n:ruijie@10.0.0.1/3": ["Gi0/3"]}
+
+
+def test_switches_of_one_name_are_told_apart_by_what_they_hear():
+    core = _switch("10.0.0.1", "core", [
+        Neighbor(n, f"Gi0/{n}", "Switch", "Gi0/1", "", "", "LLDP", f"c{n}") for n in (1, 2)],
+        ports=[(1, "Gi0/1"), (2, "Gi0/2")])
+    others = [_switch(f"10.0.0.{n + 1}", "Switch", [Neighbor(1, "Gi0/1", "core", f"Gi0/{n}", "", "", "LLDP", "c0")],
+                      ports=[(1, "Gi0/1")]) for n in (1, 2)]
+    topo = tv.build_topology([core, *others], neighbor_kind)
+    assert _ports_of(topo, "sw:10.0.0.1") == {"sw:10.0.0.2": ["Gi0/1"], "sw:10.0.0.3": ["Gi0/2"]}
+    assert len(topo.nodes) == 3
+
+
+def test_a_name_only_one_switch_has_still_finds_it():
+    """With its domain, another of its addresses, and two links."""
+    core = _switch("10.0.0.1", "core", [
+        Neighbor(n, f"Gi0/{n}", "acc1.corp.local", f"Gi0/{n}", "10.9.9.9", "", "LLDP", "c1") for n in (1, 2)],
+        ports=[(1, "Gi0/1"), (2, "Gi0/2")])
+    topo = tv.build_topology([core, _switch("10.0.0.2", "acc1", [])], neighbor_kind)
+    assert _ports_of(topo, "sw:10.0.0.1") == {"sw:10.0.0.2": ["Gi0/1", "Gi0/2"]}
+
+
+@pytest.mark.parametrize("back", [None, "Gi0/1", "to acc"])
+def test_a_stack_sending_an_id_from_each_member_is_one_switch(back):
+    """Read at another address, hearing the core on no link, one, or by a
+    description that isn't the port's name."""
+    core = _switch("10.0.0.1", "core", [
+        Neighbor(n, f"Gi0/{n}", "acc1", f"Gi{n}/0/49", "10.9.9.9", "cisco WS-C2960X", "LLDP", f"c{n}")
+        for n in (1, 2)], ports=[(1, "Gi0/1"), (2, "Gi0/2")])
+    heard = [Neighbor(49, "Gi1/0/49", "core", back, "10.0.0.1", "", "LLDP", "c0")] if back else []
+    topo = tv.build_topology([core, _switch("10.0.0.2", "acc1", heard)], neighbor_kind)
+    assert set(topo.nodes) == {"sw:10.0.0.1", "sw:10.0.0.2"}
+    assert {"Gi0/1", "Gi0/2"} <= set(_ports_of(topo, "sw:10.0.0.1")["sw:10.0.0.2"])
+
+
+def test_a_stack_describing_its_uplinks_alike_is_one_switch():
+    """Each port of it sends the same text over LLDP, its name over CDP."""
+    core = _switch("10.0.0.1", "core", [
+        neighbor for n in (1, 2) for neighbor in (
+            Neighbor(n, f"Gi0/{n}", "acc1", "Uplink", "10.9.9.9", "cisco WS-C2960X", "LLDP", f"c{n}"),
+            Neighbor(n, f"Gi0/{n}", "acc1", f"Gi{n}/0/49", "10.9.9.9", "cisco WS-C2960X", "CDP"))],
+        ports=[(1, "Gi0/1"), (2, "Gi0/2")])
+    topo = tv.build_topology([core, _switch("10.0.0.2", "acc1", [])], neighbor_kind)
+    assert set(topo.nodes) == {"sw:10.0.0.1", "sw:10.0.0.2"}
+    assert _ports_of(topo, "sw:10.0.0.1") == {"sw:10.0.0.2": ["Gi0/1", "Gi0/2"]}
+
+
+@pytest.mark.parametrize("protocols", [("LLDP", "CDP"), ("CDP", "LLDP")])
+@pytest.mark.parametrize("read", [0, 2])
+def test_a_shared_name_heard_over_both_protocols_is_one_device_a_port(protocols, read):
+    """Two rows, as each gives another address. CDP sends no LLDP ID, so the
+    one heard on that port tells."""
+    core = _switch("10.0.0.1", "core", [
+        Neighbor(n, f"Gi0/{n}", "Switch", "Gi0/1", "10.9.9.9" if protocol == "LLDP" else f"10.9.8.{n}",
+                 "cisco WS-C2960X", protocol, f"c{n}" * (protocol == "LLDP"))
+        for n in (1, 2) for protocol in protocols], ports=[(1, "Gi0/1"), (2, "Gi0/2")])
+    topo = tv.build_topology([core, *(_switch(f"10.0.0.{n + 2}", "Switch", []) for n in range(read))], neighbor_kind)
+    assert _ports_of(topo, "sw:10.0.0.1") == {"n:switch@c1": ["Gi0/1"], "n:switch@c2": ["Gi0/2"]}
+    assert topo.nodes["n:switch@c1"].protocol == "LLDP, CDP"
+
+
+def _two_of_one_name(texts, back):
+    """A core with a port described by each of `texts`, two to each of two
+    switches named "Switch"; `back` are the core's ports they hear."""
+    core = _switch("10.0.0.1", "core", [
+        Neighbor(n, f"Gi0/{n}", "Switch", f"Gi0/{48 + n}", "", "cisco WS-C2960X", "LLDP", f"c{(n + 1) // 2}")
+        for n in (1, 2, 3, 4)], ports=[(n, f"Gi0/{n}") for n in (1, 2, 3, 4)])
+    for port, text in zip(core.ports, texts):
+        port.alias = text
+    return [core, *(_switch(f"10.0.0.{s + 1}", "Switch", [
+        Neighbor(48 + n, f"Gi0/{48 + n}", "core", texts[n - 1] or f"Gi0/{n}", "10.0.0.1", "", "LLDP", "c0")
+        for n in back if (n + 1) // 2 == s]) for s in (1, 2))]
+
+
+@pytest.mark.parametrize("texts, back", [
+    (("",) * 4, (1, 3)),  # a link each not heard back: its LLDP ID tells
+    (("to SW1", "to SW1", "to SW2", "to SW2"), (1, 2, 3, 4)),  # a LAG's links described alike
+])
+def test_switches_of_one_name_with_two_links_each(texts, back):
+    topo = tv.build_topology(_two_of_one_name(texts, back), neighbor_kind)
+    assert len(topo.nodes) == 3
+    assert _ports_of(topo, "sw:10.0.0.1") == {
+        "sw:10.0.0.2": ["Gi0/1", "Gi0/2"], "sw:10.0.0.3": ["Gi0/3", "Gi0/4"]}
+
+
+@pytest.mark.parametrize("back", [(1, 2, 3, 4), (1, 2)])
+def test_a_description_every_port_has_doesnt_tell_whose_it_is(back):
+    """Heard by both switches, or by one on fewer links than have it."""
+    topo = tv.build_topology(_two_of_one_name(("Uplink",) * 4, back), neighbor_kind)
+    ports = _ports_of(topo, "sw:10.0.0.1")
+    assert ports["n:switch@c1"] == ["Gi0/1", "Gi0/2"] and ports["n:switch@c2"] == ["Gi0/3", "Gi0/4"]
+
+
+def _hear(ap_rows, *read, classify=neighbor_kind):
+    """A switch for each of `ap_rows`, (address, far port, LLDP ID), hearing
+    AP-1 there; the unread devices as {address: how many links}."""
+    switches = [_switch(f"10.0.0.{n}", f"sw{n}", [
+        Neighbor(1, "Gi0/1", "AP-1", port, ip, "cisco AIR-CAP1602I", "LLDP" if chassis else "CDP", chassis)
+        for ip, port, chassis in rows], ports=[(1, "Gi0/1")]) for n, rows in enumerate(ap_rows, 1)]
+    topo = tv.build_topology([*switches, *read], classify)
+    return topo, {n.ip: sum(len(e.links) for e in topo.edges if n.id in (e.a, e.b))
+                  for n in topo.nodes.values() if n.kind == "ap"}
+
+
+def test_access_points_of_one_name_are_told_apart_by_address():
+    one, two, three = "10.1.0.8", "10.1.0.9", "10.1.0.10"
+    assert _hear([[(one, "Gi0", "")], [(two, "eth1", "")], [(three, "Gi0", "")]])[1] == {one: 1, two: 1, three: 1}
+    assert _hear([[(one, "Gi0", "")], [(two, "Gi0", "")], [(one, "Gi0", "")]])[1] == {one: 2, two: 1}
+    assert _hear([[(one, "Gi0", "")], [(one, "Gi0", "")]])[1] == {one: 2}
+    # Another address by LLDP than by CDP, on one port: one device.
+    assert _hear([[(one, "Gi0", "c1"), (two, "Gi0", "")], [(two, "Gi0", "")]])[1] == {one: 2}
+    # No address on a port: its LLDP ID tells, else it's one of its own.
+    assert _hear([[(one, "Gi0", "c1")], [(two, "Gi0", "c2")], [("", "Gi1", "c2")]])[1] == {one: 1, two: 2}
+    assert _hear([[(one, "Gi0", "")], [(two, "Gi0", "")], [("", "Gi0", "")]])[1] == {one: 1, two: 1, "": 1}
+    # An address several give tells nothing: their IDs do.
+    assert len([n for n in _hear([[(one, "Gi0", "c1")], [(one, "Gi0", "c2")], [(two, "Gi0", "c3")]])[0].nodes
+                if n.startswith("n:")]) == 3
+
+
+def test_a_read_access_point_keeps_only_the_ports_of_its_address():
+    ap = SwitchInfo("10.1.0.8", name="AP-1", model="AIR-CAP1602I")
+    rows = [[("10.1.0.8", "Gi0", "")], [("10.1.0.9", "Gi0", "")], [("10.1.0.8", "Gi0", "")]]
+    assert _hear(rows, ap)[1] == {"10.1.0.8": 2, "10.1.0.9": 1}
+
+
+def test_a_switch_giving_another_address_on_each_link_stays_one():
+    rows = [[("10.1.0.8", "Gi0/1", "")], [("10.1.0.9", "Gi0/2", "")]]
+    topo, _ = _hear(rows, classify=lambda name, platform: "switch")
+    assert len(topo.nodes) == 3
+
+
+@pytest.mark.parametrize("remote", ["eth0", "mac"])
+def test_silent_access_points_of_a_read_ones_name_are_told_by_their_id(remote):
+    core = _switch("10.0.0.1", "core", [
+        Neighbor(n, f"Gi0/{n}", "Ruijie", remote if remote == "eth0" else f"m{n}", "10.44.77.254", "", "LLDP", f"c{n}")
+        for n in (1, 2)], ports=[(1, "Gi0/1"), (2, "Gi0/2")])
+    ap = SwitchInfo("10.0.0.71", name="Ruijie", model="RG-RAP2200(E)")
+    topo = tv.build_topology([core, ap], neighbor_kind, {"10.0.0.71": tv.Placed("10.0.0.1", 1, "Ruijie")})
+    assert _ports_of(topo, "sw:10.0.0.1") == {"sw:10.0.0.71": ["Gi0/1"], "n:ruijie@c2": ["Gi0/2"]}
+
+
+@pytest.mark.parametrize("serials, nodes", [
+    (("FOC1932X0AB", "FOC1932X0AB"), 3), (("FOC1932X0AB, FOC1932X0CD",) * 2, 3),
+    (("FOC1932X0AB", "FOC1932X0CD"), 4),
+    # What's there when none was set doesn't tell.
+    *(((none, none), 4) for none in ("", "N/A", "Not Specified", "0000000000", "0123456789", "1234567890",
+                                     "SN12345678", "N/A, N/A"))])
+def test_a_switch_read_at_two_addresses_is_told_by_its_serial(serials, nodes):
+    cores = [_switch(f"10.0.{n}.1", "core", []) for n in (0, 1)]
+    for info, serial in zip(cores, serials):
+        info.serial = serial
+    acc = _switch("10.0.0.2", "acc1", [Neighbor(1, "Gi0/1", "core", "Gi0/1", "10.9.9.9", "", "LLDP")])
+    topo = tv.build_topology([*cores, acc], neighbor_kind)
+    assert len(topo.nodes) == nodes and topo.neighbors("sw:10.0.0.2") == [
+        "sw:10.0.0.1" if nodes == 3 else "n:core@10.0.0.2/1"]
+
+
+def test_a_switch_whose_read_was_stopped_is_followed_again(topology_window, monkeypatch):
+    acc2 = Neighbor(4, "Gi1/0/4", "acc2", "Gi0/49", "10.0.0.3", "cisco WS-C2960X", "CDP")
+    for ip in ("10.0.0.1", "10.0.0.2"):
+        _FakeRead.INFOS[ip].neighbors.append(acc2)
+    answer = _FakeRead.start
+    monkeypatch.setattr(_FakeRead, "start", lambda self: answer(self) if self.ip == "10.0.0.1"
+                        else _FakeRead.started.append(self.ip))
+    w = topology_window
+    w.start()
+    assert list(w._reading) == ["10.0.0.2", "10.0.0.3"]
+    w.stop()
+    monkeypatch.setattr(_FakeRead, "start", answer)
+    w.read_also("10.0.0.2")  # it hears acc2, which is to be read after all
+    assert _FakeRead.started.count("10.0.0.3") == 2
+
+
+def test_stopped_before_the_first_switch_answers(topology_window, monkeypatch):
+    monkeypatch.setattr(_FakeRead, "start", lambda self: None)
+    w = topology_window
+    w.start()
+    w.stop()
+    assert w.status.text() == "Stopped before any switch answered"
+
+
+@pytest.fixture
+def silent_reads(topology_window, monkeypatch):
+    """The window, with reads that don't end till the function given is called."""
+    answer = _FakeRead.start
+    monkeypatch.setattr(_FakeRead, "start", lambda self: _FakeRead.started.append(self.ip))
+    return topology_window, lambda: monkeypatch.setattr(_FakeRead, "start", answer)
+
+
+def test_switches_left_by_a_stop_keep_to_the_limit(silent_reads):
+    w, answer = silent_reads
+    w.host.setText("10.0.0.1, 10.0.0.2, 10.0.0.3")
+    w.start()
+    w.stop()
+    w.max_switches.setValue(2)
+    answer()
+    w.read_also("10.0.0.1")
+    assert set(w._asked) == {"10.0.0.1", "10.0.0.2"} and w.view.skipped == {"10.0.0.3"}
+
+
+def test_switches_left_by_stops_are_read_once(silent_reads):
+    w, answer = silent_reads
+    w.host.setText("10.0.0.1, 10.0.0.2")
+    w.start()
+    w.stop()
+    w.read_also("10.0.0.2")  # picked by hand, and stopped again
+    w.stop()
+    answer()
+    _FakeRead.started = []
+    w.read_also("10.0.0.2")
+    assert sorted(_FakeRead.started) == ["10.0.0.1", "10.0.0.2"] and not w._stopped
+
+
+def test_discover_forgets_the_switches_a_stop_left(silent_reads):
+    w, answer = silent_reads
+    w.host.setText("10.8.8.8")
+    w.start()
+    w.stop()
+    answer()
+    _FakeRead.started = []
+    w.host.setText("10.0.0.1")
+    w.start()
+    assert _FakeRead.started == ["10.0.0.1", "10.0.0.2"]
+
+
+def test_a_line_to_the_frames_inside_keeps_clear_of_the_devices_it_passes(qapp):
+    """A switch with an access point, a last switch and one with more under
+    it: the line to the switches ran along the access point's edge, and on
+    down in line with its own."""
+    def hears(number, name, ip, platform="cisco WS-C2960X"):
+        return Neighbor(number, f"Gi1/0/{number}", name, "Gi0/1", ip, platform, "CDP")
+
+    def ap(number):
+        return hears(number, f"AP-{number}", f"10.1.0.{number}", "cisco AIR-CAP1602I")
+    infos = [
+        _switch("10.0.0.1", "core", [hears(1, "law1", "10.0.0.2"), hears(2, "shop", "10.0.0.5")]),
+        _switch("10.0.0.2", "law1", [ap(3), hears(4, "last", "10.0.0.3"), hears(5, "law2", "10.0.0.4")]),
+        _switch("10.0.0.3", "last", []),
+        _switch("10.0.0.4", "law2", [ap(6), ap(7)]),
+        _switch("10.0.0.5", "shop", [ap(8)])]
+    view = tv.TopologyView()
+    view.set_topology(tv.build_topology(infos, neighbor_kind))
+    view.set_grouped(True)
+    group = next(g for g in view.groups if g.head == "sw:10.0.0.2")
+    device = view.rects["n:ap-3"]
+    assert group.down.x() - device.right() >= 20 and group.down.y() - device.bottom() >= 20
+    assert group.rect.right() > group.down.x()
+    more, last = sorted(group.inside, key=lambda g: g.rect.left())
+    assert more.head == "sw:10.0.0.4" and list(last.rects) == ["sw:10.0.0.3"]
+    assert last.rect.left() + last.columns[0][0] > device.right()  # not under its line

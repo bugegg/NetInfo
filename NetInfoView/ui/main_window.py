@@ -54,7 +54,7 @@ from ..ping.icmp import _IP_DONTFRAG
 from ..ping.usage import Usage
 from ..ping.network_interfaces import list_interfaces as list_network_interfaces
 from ..settings import DisplayMode, HistoryMode, Settings
-from . import fonts
+from . import fonts, threads
 from .dashboard import Dashboard, WindowThemer, apply_theme, theme_combo_popups
 from .add_hosts_dialog import AddHostsDialog
 from .app_update_thread import UpdateCheckThread, UpdateDownloadThread
@@ -199,7 +199,9 @@ class MainWindow(QMainWindow):
         self._dashboard = Dashboard(self, list_network_interfaces())
         self.setCentralWidget(self._dashboard)
 
-        self.statusBar().showMessage("0 devices")
+        #: What _update_status_text last showed, to tell it from a message.
+        self._status_text = "0 devices"
+        self.statusBar().showMessage(self._status_text)
         self._apply_view_settings()
 
         self._device_info_timer = QTimer(self)
@@ -210,6 +212,8 @@ class MainWindow(QMainWindow):
         self._usage_timer.timeout.connect(self._refresh_usage)
         self._usage_timer.start(USAGE_REFRESH_MS)
         #: Fires DEVICE_INFO_SOON_MS after a host first answers.
+        #: Stop ends the lookups too: none until the next Start.
+        self._device_info_stopped = False
         self._device_info_soon = QTimer(self)
         self._device_info_soon.setSingleShot(True)
         self._device_info_soon.timeout.connect(self._refresh_device_info)
@@ -261,7 +265,7 @@ class MainWindow(QMainWindow):
         self._history_view.verticalHeader().setVisible(False)
         self._history_view.verticalHeader().setDefaultSectionSize(20)
         self._history_view.horizontalHeader().setStretchLastSection(True)
-        for index, width in enumerate((150, 170, 130, 180, 110, 60)):
+        for index, width in enumerate((150, 170, 130, 180, 60, 60, 50, 110)):
             self._history_view.setColumnWidth(index, width)
 
         self._splitter = QSplitter(Qt.Orientation.Vertical)
@@ -1521,6 +1525,7 @@ class MainWindow(QMainWindow):
         # tries again, and a sweep follows straight after each first answer.
         # Hosts already fully resolved are still left alone.
         self._device_info_attempts.clear()
+        self._device_info_stopped = False
         self._answered_keys.clear()
         targets = [entry.to_target() for entry in self._model.entries()]
         self._engine = EngineThread(targets, self._engine_options())
@@ -1573,6 +1578,9 @@ class MainWindow(QMainWindow):
         if self._engine is not None:
             self._engine.stop_pinging()
             self._freeze_graphs(time.time())
+            self._device_info_stopped = True
+            if self._device_info_thread is not None:
+                self._device_info_thread.stop()
 
     def _freeze_graphs(self, at: float | None) -> None:
         self._stopped_at = at
@@ -1610,6 +1618,8 @@ class MainWindow(QMainWindow):
                         rtt_ms=result.rtt_ms,
                         ttl=result.ttl,
                         key=key,
+                        bytes=result.bytes,
+                        seq=result.seq,
                     )
                 )
         self._model.apply_results(batch)
@@ -1651,6 +1661,8 @@ class MainWindow(QMainWindow):
         thread: doing it here once scanned a few hundred hosts made the
         whole app freeze every tick waiting on reverse-DNS timeouts.
         """
+        if self._device_info_stopped:
+            return
         if self._device_info_thread is not None:
             return  # previous sweep still running; skip this tick, don't pile up
         self._device_info_wanted = False
@@ -2118,7 +2130,23 @@ class MainWindow(QMainWindow):
             message += f" · {hidden} hidden by filter"
         if selected:
             message += f" · {selected} selected"
+        if tasks := self.running_tasks():
+            message += " · Running: " + ", ".join(tasks)
+        self._status_text = message
         self.statusBar().showMessage(message)
+
+    def running_tasks(self) -> list[str]:
+        """What the app is doing in the background, in any window; the
+        pinging itself is told apart."""
+        return threads.task_names((
+            self._mtu_thread, self._vendor_update_thread, self._update_check_thread,
+            self._update_download_thread, self._device_info_thread, *self._usage_threads))
+
+    def refresh_tasks(self) -> None:
+        """Keep the tasks in the status bar current, but leave a message
+        ("Copied 3 item(s)") there until it goes."""
+        if self.statusBar().currentMessage() in ("", self._status_text):
+            self._update_status_text()
 
     # -- shutdown ----------------------------------------------------------
 
@@ -2148,6 +2176,8 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         if app is not None and self._window_themer is not None:
             app.removeEventFilter(self._window_themer)
+        if self._device_info_thread is not None:
+            self._device_info_thread.stop()  # waited for below
         if self._engine is not None:
             self._engine.stop_pinging()
             self._engine.wait(3000)

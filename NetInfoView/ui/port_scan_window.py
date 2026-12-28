@@ -38,6 +38,7 @@ PROGRESS_INTERVAL_S = 0.1
 
 
 class PortScanThread(QThread):
+    TASK = "Port Scan"
     #: PortResult of an open port (UDP open|filtered ones are only counted).
     found = pyqtSignal(object)
     progress = pyqtSignal(int, int)  # scanned, total

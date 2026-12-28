@@ -372,6 +372,7 @@ class MacFilter(QSortFilterProxyModel):
 
 
 class SwitchPanelThread(QThread):
+    TASK = "Reading switch"
     done = pyqtSignal(object)  # SwitchInfo
 
     def __init__(self, ip: str, communities: list[str], macs: bool = True) -> None:
@@ -400,6 +401,8 @@ class SwitchPanelThread(QThread):
 class ArpThread(QThread):
     """Reads the ARP tables of `routers`, [(address, communities)]: `done`
     is {MAC: its IPs in order}."""
+
+    TASK = "Router ARP lookup"
     done = pyqtSignal(object)
 
     def __init__(self, routers: list[tuple[str, list[str]]]) -> None:
@@ -443,6 +446,7 @@ def member_word(model: str) -> str:
 
 
 class CounterPollThread(QThread):
+    TASK = "Port traffic"
     done = pyqtSignal(str, int, object)  # ip, ifIndex, (octets in, octets out) or None
 
     def __init__(self, ip: str, community: str, version: int, if_index: int) -> None:
@@ -624,6 +628,7 @@ def line_mark(color: str) -> QFrame:
 
 
 class StatusPollThread(QThread):
+    TASK = "Port status"
     done = pyqtSignal(str, object)  # ip, {ifIndex: switch_ports.PortStatus}
 
     def __init__(self, ip: str, community: str, version: int) -> None:
@@ -635,6 +640,7 @@ class StatusPollThread(QThread):
 
 
 class InventoryThread(QThread):
+    TASK = "Switch inventory"
     done = pyqtSignal(str, object)  # ip, [switch_ports.Part], or None without an answer
 
     def __init__(self, ip: str, community: str, version: int) -> None:
@@ -2088,13 +2094,15 @@ class SwitchPanelWindow(QWidget):
     def _keep_scroll(self) -> Callable[[], None]:
         """Note where the page and the MAC table are scrolled; the returned
         function puts them back (a refresh must not jump to the top)."""
-        bars = [self._page.verticalScrollBar(), self.mac_view.verticalScrollBar()]
-        values = [bar.value() for bar in bars]
+        # The views, not their bars: those are Qt's own, and PyQt isn't told
+        # when they're deleted.
+        views = [self._page, self.mac_view]
+        values = [view.verticalScrollBar().value() for view in views]
 
         def restore() -> None:
             try:
-                for bar, value in zip(bars, values):
-                    bar.setValue(value)
+                for view, value in zip(views, values):
+                    view.verticalScrollBar().setValue(value)
             except RuntimeError:  # the window closed meanwhile
                 pass
         return restore

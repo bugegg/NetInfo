@@ -146,7 +146,7 @@ def send_echo(
         rtt = float(reply.RoundTripTime) if reply.RoundTripTime else min(elapsed_ms, 0.99)
         if not status.succeeded:
             return PingResult(status, rtt if error_rtt else None, reply_ip, ttl_seen)
-        return PingResult(PingStatus.SUCCEEDED, rtt, reply_ip, ttl_seen)
+        return PingResult(PingStatus.SUCCEEDED, rtt, reply_ip, ttl_seen, bytes=reply.DataSize + 8)
     finally:
         api.close(handle)
 

@@ -13,6 +13,7 @@ from ..ping.vendor_update import VendorUpdateError, mark_checked, update
 
 
 class VendorUpdateThread(QThread):
+    TASK = "MAC vendor update"
     succeeded = pyqtSignal(int)  # entry count now held; 0 when already up to date
     failed = pyqtSignal(str)  # error message
 

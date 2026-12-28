@@ -198,7 +198,10 @@ def find(ip: str, mac: str, switches: list[SwitchInfo], towards: dict[tuple[str,
                 if cancelled():
                     raise Cancelled
                 gateways = snmp_arp.guess_gateways([ip]) if guess_routers else []
-                extra = snmp_arp.lookup_many([ip], list(routers or []) + gateways, community).get(ip, "")
+                extra = snmp_arp.lookup_many([ip], list(routers or []) + gateways, community,
+                                             cancelled=cancelled).get(ip, "")
+                if cancelled():
+                    raise Cancelled
         first = False
         result = _look_up(ip, mac, tables, towards, extra)
         extra = extra or result.mac
@@ -240,7 +243,10 @@ def find_many(ips: list[str], switches: list[SwitchInfo], towards: dict[tuple[st
                 raise Cancelled
             if missing:
                 gateways = snmp_arp.guess_gateways(missing) if guess_routers else []
-                macs.update(snmp_arp.lookup_many(missing, list(routers or []) + gateways, community))
+                macs.update(snmp_arp.lookup_many(missing, list(routers or []) + gateways, community,
+                                                 cancelled=cancelled))
+                if cancelled():
+                    raise Cancelled
         results = {ip: _look_up(ip, "", tables, towards, macs.get(ip, "")) for ip in ips}
         todo = sorted({s.towards for r in results.values() for s in r.spots} & by_ip.keys() - asked)
     for result in results.values():

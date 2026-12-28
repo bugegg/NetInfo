@@ -31,13 +31,11 @@ from ..model.columns import COLUMNS, typed_name
 from ..model.samples import nice_ceiling
 from ..ping.port_scan import STATIC_PORTS, STATIC_UDP_PORTS
 from ..settings import DisplayMode
-from . import fonts, glyphs, threads
+from . import fonts, glyphs
 
 BLUE = "#087dff"
 GREEN = "#16a34a"
-#: The status dot while nothing is running.
-IDLE_DOT = "#c9ccd1"
-#: How often the status dot blinks while a task runs.
+#: How often the online hosts' dots blink while they're pinged.
 BLINK_MS = 1000
 RED = "#e5383b"
 
@@ -74,7 +72,7 @@ RENAMED_COLUMNS = {"succeed_count": "Succeed", "failed_count": "Failed"}
 #: Hostname never gets narrower than this when it fills the spare width.
 STRETCH_MIN_WIDTH = 180
 #: History view columns: time, host, IP, status, latency, TTL.
-HISTORY_TITLES = {0: "Time", 1: "Host", 2: "IP address", 3: "Status", 4: "Latency", 5: "TTL"}
+HISTORY_TITLES = {0: "Time", 1: "Host", 2: "IP address", 3: "Status", 7: "Latency"}
 
 
 def column_index(key: str) -> int:
@@ -224,8 +222,11 @@ class HistoryStatusDelegate(QStyledItemDelegate):
         opt.text = ""
         opt.widget.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
         ok = text == "Succeeded"
+        painter.save()
+        painter.setClipRect(option.rect)  # "Destination Host Unreachable" is wider
         draw_badge(painter, QRectF(option.rect).adjusted(12, 0, 0, 0), text,
                    "#dcf6e4" if ok else "#fde2e2", "#15803d" if ok else "#c62828")
+        painter.restore()
 
 
 class TextDelegate(QStyledItemDelegate):
@@ -1011,8 +1012,7 @@ class Dashboard(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(1000)
-        #: Blinks the status dot while pinging or any other task runs.
-        self._blink_on = True
+        #: Blinks the dots of the grid's online hosts while pinging.
         self.blink_timer = QTimer(self)
         self.blink_timer.setInterval(BLINK_MS)
         self.blink_timer.timeout.connect(self._blink)
@@ -1696,9 +1696,10 @@ class Dashboard(QWidget):
         hv.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         hv.setItemDelegateForColumn(0, TimeDelegate(hv))
         hv.setItemDelegateForColumn(3, HistoryStatusDelegate(hv))
-        hv.setItemDelegateForColumn(4, TextDelegate(hv, " ms"))
-        hv.setItemDelegateForColumn(5, TextDelegate(hv))
-        for index, width in ((0, 76), (1, 120), (2, 104), (3, 104), (4, 70), (5, 40)):
+        for column in (4, 5, 6):  # bytes, sequence number, TTL
+            hv.setItemDelegateForColumn(column, TextDelegate(hv))
+        hv.setItemDelegateForColumn(7, TextDelegate(hv, " ms"))
+        for index, width in enumerate((76, 120, 104, 144, 56, 52, 46, 90)):
             hv.setColumnWidth(index, width)
         table_card = QFrame()
         table_card.setObjectName("card")
@@ -1823,12 +1824,7 @@ class Dashboard(QWidget):
 
     def busy(self) -> bool:
         """Pinging, or some other task (a scan, a test, an update) running."""
-        w = self.window
-        if w._engine is not None or threads.any_running():
-            return True
-        return any(t is not None and t.isRunning() for t in (
-            w._mtu_thread, w._vendor_update_thread, w._update_check_thread,
-            w._update_download_thread, w._device_info_thread))
+        return self.window._engine is not None or bool(self.window.running_tasks())
 
     def _set_dot(self, name: str) -> None:
         if self.connection_dot.objectName() != name:
@@ -1836,16 +1832,11 @@ class Dashboard(QWidget):
             self.connection_dot.style().polish(self.connection_dot)
 
     def _blink(self) -> None:
-        if not self.busy():
-            # The task ended between refreshes: settle on idle now.
+        if self.window._engine is None:  # stopped between refreshes
             self.blink_timer.stop()
-            self._set_dot("dotIdle")
             self._blink_grid(True)
             return
-        self._blink_on = not self._blink_on
-        self._set_dot("dotOnline" if self._blink_on else "dotBlinkOff")
-        # Other tasks than pinging keep the sidebar's dot blinking, not these.
-        self._blink_grid(self._blink_on or self.window._engine is None)
+        self._blink_grid(not self.status_delegate.dot_on)
 
     def _blink_grid(self, on: bool) -> None:
         """The dots of the grid's online hosts, on or faint: only their
@@ -1863,6 +1854,7 @@ class Dashboard(QWidget):
         catches up."""
         if self.isVisible() and not self.window.isMinimized():
             self.refresh()
+            self.window.refresh_tasks()
 
     def refresh(self, *_):
         w = self.window
@@ -1884,17 +1876,15 @@ class Dashboard(QWidget):
         self.subtitle.setText(subtitle)
         self.connection_state.setText("Go Live!" if ip else "Not connected")
         self.connection_ip.setText(ip)
-        busy = bool(ip) and self.busy()
-        if busy and not self.blink_timer.isActive():
-            self._blink_on = True
-            self.blink_timer.start()
-        elif not busy:
-            self.blink_timer.stop()
-            self._blink_grid(True)
-        self._set_dot("dotOffline" if not ip else
-                      ("dotOnline" if self._blink_on else "dotBlinkOff") if busy else "dotIdle")
+        # Green while something runs, else red.
+        self._set_dot("dotOnline" if ip and self.busy() else "dotOffline")
 
         running = w._engine is not None
+        if not running or not ip:
+            self.blink_timer.stop()
+            self._blink_grid(True)
+        elif not self.blink_timer.isActive():
+            self.blink_timer.start()
         self.start_button.setVisible(not running)
         self.stop_button.setVisible(running)
         for buttons in (self.filter_buttons, self.stat_buttons):
@@ -2135,8 +2125,6 @@ def apply_theme(window) -> None:
         QLabel#fieldValue {{ font-size: 12px; }}
         QLabel#dotOnline {{ color: {GREEN}; font-size: 11px; }}
         QLabel#dotOffline {{ color: {RED}; font-size: 11px; }}
-        QLabel#dotIdle {{ color: {IDLE_DOT}; font-size: 11px; }}
-        QLabel#dotBlinkOff {{ color: transparent; font-size: 11px; }}
         QPushButton#statTile {{ border: none; background: transparent; border-radius: 6px;
             margin: 0 4px; }}
         QPushButton#statTile:hover {{ background: {c['hover']}; }}

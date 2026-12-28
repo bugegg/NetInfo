@@ -117,8 +117,13 @@ def agent():
                                         + ber.encode(tag, value))
             pdu = ber.encode(0xA2, ber.encode_int(ber.decode_int(message, id_start, id_end))
                              + ber.encode_int(0) + ber.encode_int(0) + ber.encode(ber.SEQUENCE, binds))
-            sock.sendto(ber.encode(ber.SEQUENCE, message[v_start - 2:v_end]
-                                   + ber.encode(OCTET, community.encode()) + pdu), peer)
+            try:
+                sock.sendto(ber.encode(ber.SEQUENCE, message[v_start - 2:v_end]
+                                       + ber.encode(OCTET, community.encode()) + pdu), peer)
+            except OSError:
+                if sock.fileno() == -1:  # the test ended, and closed it, meanwhile
+                    return
+                raise
 
     threading.Thread(target=serve, daemon=True).start()
     state["port"] = sock.getsockname()[1]
@@ -2189,3 +2194,47 @@ def test_arp_thread_stops_between_routers(qapp, monkeypatch):
 
 def test_neighbours_lldp_id(agent):
     assert next(n for n in _fetch(agent).neighbors if n.name == "core-sw1").chassis == "00:AA:BB:CC:DD:01"
+
+
+def test_the_fake_agent_only_hides_its_own_closing(agent, monkeypatch):
+    """An answer too big to send is a mistake in a test: it must be seen."""
+    errors, seen = [], threading.Event()
+    monkeypatch.setattr(threading, "excepthook", lambda args: (errors.append(args.exc_type), seen.set()))
+    agent["mib"][sp.SYS_NAME] = _s("x" * 70000)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.sendto(sp.snmp_test.build_get(1, [sp.SYS_NAME], b"s3cret", sp.VERSION_2C),
+                    ("127.0.0.1", agent["port"]))
+        assert seen.wait(5)
+    assert errors == [OSError]
+
+
+@pytest.mark.parametrize("tag, uptime", [(0x43, b"\x7f" * 200), (OCTET, b"up 200 days, " * 12)])
+def test_an_uptime_that_isnt_one_leaves_the_last_change_unknown(agent, tag, uptime):
+    agent["mib"][sp.SYS_UPTIME] = (tag, uptime)
+    info = _fetch(agent)
+    assert len(info.ports) == 14 and not info.error
+    assert all(port.changed_ago is None for port in info.ports)
+
+
+@pytest.mark.parametrize("refresh", ["show_info", "apply_status"])
+def test_a_window_deleted_before_its_scroll_is_put_back(shown, monkeypatch, refresh):
+    """The scroll bars are Qt's own: held on to, they'd be used after they're
+    freed. Only noted here, with setValue replaced, so a failure can't crash."""
+    from PyQt6 import sip
+    from PyQt6.QtWidgets import QScrollBar
+
+    from NetInfoView.ui import switch_panel_window as spw
+    w = shown(_switch(FORTY_EIGHT, ip="10.0.0.1"))
+    later, touched = [], []
+    monkeypatch.setattr(spw.QTimer, "singleShot", lambda ms, call: later.append(call))
+    if refresh == "show_info":
+        w.show_info(_switch(FORTY_EIGHT, ip="10.0.0.1"))
+    else:
+        w.apply_status({})
+    assert later
+    monkeypatch.setattr(w, "close", lambda: None)  # the fixture's, on what's gone
+    sip.delete(w)
+    monkeypatch.setattr(QScrollBar, "setValue", lambda self, value: touched.append(value), raising=False)
+    for call in later:
+        call()
+    assert not touched

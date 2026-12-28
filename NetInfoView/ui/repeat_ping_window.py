@@ -64,6 +64,7 @@ UPDATE_INTERVAL_S = 0.1
 
 
 class RepeatPingThread(QThread):
+    TASK = "Repeat Ping"
     #: Result characters since the last update, and the stats so far.
     progress = pyqtSignal(str, object)
     #: Address pinged ("" if the host didn't resolve).

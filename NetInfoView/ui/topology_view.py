@@ -233,17 +233,57 @@ def _shared_names(infos: list[SwitchInfo]) -> set[str]:
     return {name for (name, _), at in heard.items() if len(at) > 1 and len(ids[name]) > 1}
 
 
+def _told_by(info: SwitchInfo) -> str:
+    """What says two addresses read are one device: its serial number, else
+    (none, or what's there when none was set: "N/A", "0000000000",
+    "1234567890") only the address."""
+    for serial in info.serial.split(","):
+        text = re.sub(r"[^0-9a-z]", "", serial.lower())
+        if (len(text) >= 6 and any(ch.isdigit() for ch in text) and len(set(text)) > 3
+                and text.removeprefix("sn") not in "0123456789" * 3):
+            return info.serial
+    return info.ip
+
+
+def _access_points_by_address(infos: list[SwitchInfo], classify: Callable[[str, str], str]
+                              ) -> dict[tuple[str, int, str], str]:
+    """For the names that access points at different addresses send: (switch,
+    ifIndex, name) -> an address that stands for the one there. Two on one
+    port are the same one's, by LLDP and by CDP. Only access points: a switch
+    may well give another of its addresses on each link."""
+    at: dict[str, dict[tuple[str, int], set[str]]] = {}
+    for info in infos:
+        for n in info.neighbors:
+            if n.ip and n.name != NO_NAME and short_name(n.name) and classify(n.name, n.platform) == "ap":
+                at.setdefault(short_name(n.name), {}).setdefault((info.ip, n.if_index), set()).add(n.ip)
+    found: dict[tuple[str, int, str], str] = {}
+    for name, spots in at.items():
+        devices: list[set[str]] = []
+        for ips in spots.values():
+            same = [d for d in devices if d & ips]
+            devices = [d for d in devices if not d & ips] + [ips.union(*same)]
+        if len(devices) > 1:
+            found.update(((*spot, name), min(next(d for d in devices if d & ips)))
+                         for spot, ips in spots.items())
+    return found
+
+
 def build_topology(infos: list[SwitchInfo], classify: Callable[[str, str], str],
                    placed: dict[str, Placed] | None = None) -> Topology:
     """Nodes for the switches in `infos` and every neighbour they hear, one
     per device (a device two switches hear is one node; a switch heard by
-    another one read is that one), and an edge per pair that's linked.
+    another one read is that one), and an edge per pair that's linked. A name
+    that several devices have doesn't tell which of them is heard: without
+    another sign, it's a device of its own.
     `classify(name, platform)` tells a device's kind. `placed` gives the
     port of those of `infos` (by address) that LLDP / CDP doesn't link.
     A neighbour that gives no name, address or description (a PC's network
     card, only a MAC) is left out: the Switch Panel lists those."""
     topo = Topology()
-    scanned: dict[str, str] = {}  # short name / ip -> scanned node id
+    scanned: dict[str, str] = {}  # ip -> scanned node id
+    #: Short name, its own or the one it's heard by -> the read devices that
+    #: have it: {what tells it (_told_by): node id}.
+    owners: dict[str, dict[str, str]] = {}
     for info in infos:
         node_id = f"sw:{info.ip}"
         # An access point bridges too, so it's read like a switch; only its
@@ -252,17 +292,39 @@ def build_topology(infos: list[SwitchInfo], classify: Callable[[str, str], str],
         topo.nodes[node_id] = Node(node_id, display_name(info.name) or info.ip, info.ip, info.model,
                                    kind, scanned=kind == "switch")
         scanned[info.ip] = node_id
-        if info.name and short_name(info.name):
-            scanned.setdefault(short_name(info.name), node_id)
+        spot = (placed or {}).get(info.ip)
+        for name in {short_name(info.name), short_name(spot.heard_as) if spot else ""} - {""}:
+            owners.setdefault(name, {}).setdefault(_told_by(info), node_id)
+    ids: dict[str, set[str]] = {}
+    #: (switch, ifIndex, name) -> the LLDP IDs heard there: CDP sends none.
+    ids_at: dict[tuple[str, int, str], set[str]] = {}
+    for info in infos:
+        for n in info.neighbors:
+            if n.chassis:
+                name = short_name(n.name)
+                ids.setdefault(name, set()).add(n.chassis)
+                ids_at.setdefault((info.ip, n.if_index, name), set()).add(n.chassis)
+    ap_at = _access_points_by_address(infos, classify)
+    apart = {name for _, _, name in ap_at}
+    #: Names that don't tell which device it is: several read have it, or ones
+    #: that weren't do too. A switch may send more than one LLDP ID (a stack),
+    #: and one description ("Uplink") from several ports, so neither tells;
+    #: an access point doesn't, so another ID (or address) is another one.
+    several = {name for name, nodes in owners.items() if len(nodes) > 1
+               or (len(ids.get(name, ())) > 1 or name in apart) and all(topo.nodes[n].kind == "ap" for n in nodes.values())}
+    by_name = {name: next(iter(nodes.values())) for name, nodes in owners.items() if name not in several}
 
     by_mac: dict[str, list[Neighbor]] = {}  # switch -> what its MAC table places
+    #: (switch, ifIndex, name heard there) -> the read device that is: several
+    #: access points may send the same name.
+    heard_at: dict[tuple[str, int, str], str] = {}
     for ip, spot in (placed or {}).items():
         node = topo.nodes.get(f"sw:{ip}")
         if node is None or f"sw:{spot.switch}" not in topo.nodes:
             continue
         if spot.heard_as:  # the neighbour of that name is this node
             node.name = display_name(spot.heard_as)
-            scanned[short_name(spot.heard_as)] = node.id
+            heard_at[spot.switch, spot.if_index, short_name(spot.heard_as)] = node.id
             continue
         node.protocol = MAC_TABLE
         port, uplink = (next((p.name for i in infos if i.ip == switch for p in i.ports + i.lags
@@ -275,20 +337,73 @@ def build_topology(infos: list[SwitchInfo], classify: Callable[[str, str], str],
     # often sends the port's description ("to CORE Port Twe 1/0/1") rather
     # than its name, which is what the far end must be matched on.
     named: dict[str, dict[str, object]] = {}
+    #: And the texts several of its ports have, like a description given to
+    #: both links of a LAG.
+    alike: dict[str, dict[str, list]] = {}
     for info in infos:
-        names: dict[str, object] = {}
-        clashes: set[str] = set()
+        names: dict[str, list] = {}
         for port in info.ports + info.lags:
             for text in {port.name, port.descr, port.alias, short_port(port.name)}:
                 key = text.strip().lower()
                 if not key:
                     continue
-                if key in names and names[key] is not port:
-                    clashes.add(key)
-                names.setdefault(key, port)
-        named[f"sw:{info.ip}"] = {k: v for k, v in names.items() if k not in clashes}
+                same_text = names.setdefault(key, [])
+                if not any(other is port for other in same_text):
+                    same_text.append(port)
+        named[f"sw:{info.ip}"] = {k: v[0] for k, v in names.items() if len(v) == 1}
+        alike[f"sw:{info.ip}"] = {k: v for k, v in names.items() if len(v) > 1}
 
-    shared = _shared_names(infos)
+    # A switch that hears this one back says which port it's on.
+    #: (far switch, text of several of its ports, name) -> the read devices
+    #: of that name that hear the text, and on which of their ports.
+    told: dict[tuple[str, str, str], dict[str, set[int]]] = {}
+    for info in infos:
+        for n in info.neighbors:
+            far_id = scanned.get(n.ip) or by_name.get(short_name(n.name), "")
+            text = n.remote_port.strip().lower()
+            far = named.get(far_id, {}).get(text)
+            if far is not None:
+                heard_at.setdefault((topo.nodes[far_id].ip, far.if_index, short_name(info.name)), f"sw:{info.ip}")
+            elif text in alike.get(far_id, {}):
+                told.setdefault((far_id, text, short_name(info.name)), {}).setdefault(
+                    f"sw:{info.ip}", set()).add(n.if_index)
+    # Those ports are all its own when no other device of its name hears the
+    # text, and it does on as many links.
+    names_at = {(info.ip, n.if_index, short_name(n.name)) for info in infos for n in info.neighbors}
+    for (far_id, text, name), by in told.items():
+        ip = topo.nodes[far_id].ip
+        spots = [at for port in alike[far_id][text] if (at := (ip, port.if_index, name)) in names_at]
+        if len(by) == 1:
+            (node_id, links), = by.items()
+            if len(spots) <= len(links):
+                for at in spots:
+                    heard_at.setdefault(at, node_id)
+
+    #: (name, LLDP ID) -> the read devices told by a port or address that
+    #: sent it: the same ID on another port is the same device.
+    by_id: dict[tuple[str, str], set[str]] = {}
+    for info in infos:
+        for n in info.neighbors:
+            name = short_name(n.name)
+            known = scanned.get(n.ip) or heard_at.get((info.ip, n.if_index, name))
+            if known and n.chassis and len(ids_at[info.ip, n.if_index, name]) == 1:
+                by_id.setdefault((name, n.chassis), set()).add(known)
+
+    #: (name, address of ap_at) -> the LLDP IDs heard from it, and the read
+    #: device it is; and back from an ID to the addresses.
+    ap_ids: dict[tuple[str, str], set[str]] = {}
+    ap_read: dict[tuple[str, str], str] = {}
+    id_aps: dict[tuple[str, str], set[str]] = {}
+    for info in infos:
+        for n in info.neighbors:
+            spot = (info.ip, n.if_index, short_name(n.name))
+            if (address := ap_at.get(spot)) is not None:
+                if node_id := scanned.get(n.ip) or heard_at.get(spot):
+                    ap_read[spot[2], address] = node_id
+                for chassis in ids_at.get(spot, ()):
+                    ap_ids.setdefault((spot[2], address), set()).add(chassis)
+                    id_aps.setdefault((spot[2], chassis), set()).add(address)
+    shared = _shared_names(infos) | several | apart
     edges: dict[tuple[str, str], Edge] = {}
     for info in infos:
         here = f"sw:{info.ip}"
@@ -296,16 +411,32 @@ def build_topology(infos: list[SwitchInfo], classify: Callable[[str, str], str],
         for neighbor in info.neighbors + by_mac.get(info.ip, []):
             named_so = "" if neighbor.name == NO_NAME else neighbor.name
             name = short_name(named_so)
-            other = scanned.get(neighbor.ip) or (scanned.get(name) if name else None)
+            other = (scanned.get(neighbor.ip) or heard_at.get((info.ip, neighbor.if_index, name))
+                     or by_name.get(name))
+            chassis = neighbor.chassis
+            if not chassis:  # heard over LLDP there too?
+                at = ids_at.get((info.ip, neighbor.if_index, name), set())
+                chassis = next(iter(at)) if len(at) == 1 else ""
+            if other is None and len(known := by_id.get((name, chassis), ())) == 1:
+                other = next(iter(known))
+            address = ap_at.get((info.ip, neighbor.if_index, name), "")
+            if not address and len(known := id_aps.get((name, chassis), ())) == 1:
+                address = next(iter(known))
+            if len(ap_ids.get((name, address), ())) > 1:
+                address = ""  # several send it (a made-up one): only the ID tells
+            if other is None and address:
+                other = ap_read.get((name, address))
             if other is None:
                 if not (name or neighbor.ip or neighbor.platform):
                     continue
                 # Without a name or address, one device per port heard on.
                 other = "n:" + (name or neighbor.ip
                                 or f"{info.ip}/{neighbor.if_index}/{neighbor.remote_port}")
-                chassis = neighbor.chassis if name in shared else ""
-                if chassis:
-                    other += f"@{chassis}"
+                chassis = chassis if name in shared else ""
+                if address or chassis:
+                    other += f"@{address or chassis}"
+                elif name in several or name in apart:  # no telling: one per port
+                    other += f"@{info.ip}/{neighbor.if_index}"
                 node = topo.nodes.get(other)
                 if node is None:
                     node = topo.nodes[other] = Node(
@@ -497,6 +628,9 @@ class TopologyView(QWidget):
     #: Over a frame: the room for its line's label. Between two devices in
     #: one that have no label of their own.
     GROUP_TOP, CLOSE_GAP = 34, 8
+    #: Between the devices in a frame and the line that runs past them to the
+    #: frames inside it: closer, it looks like one of theirs.
+    PASS_GAP = 24
     #: The dots the diagram is drawn on, one to the next (as shown).
     DOTS = 20
 
@@ -1100,10 +1234,15 @@ class TopologyView(QWidget):
         right = max(r.right() for r in rects.values()) + pad
         bottom = max(r.bottom() for r in rects.values()) + pad
         if group.inside:
-            group.down = QPointF(right - pad / 2, bottom)
+            right += self.PASS_GAP - pad
+            bottom += self.PASS_GAP - pad
+            group.down = QPointF(right, bottom)
+            right += pad
             bottom += self.GROUP_TOP
             x = float(pad)
-            for g in group.inside:
+            # The one for the last switches on it at the right: the line into
+            # it is at its left, right under the line to the devices above.
+            for g in sorted(group.inside, key=lambda g: not g.head):
                 g.rect.moveTo(x, bottom)
                 x += g.rect.width() + gap
             right = max(right, x - gap + pad)

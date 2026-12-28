@@ -10,6 +10,7 @@ from ..ping.switch_ports import Cancelled
 
 
 class ClientFindThread(QThread):
+    TASK = "Finding a client"
     found = pyqtSignal(object)  # ClientResult
     failed = pyqtSignal(str)
 
@@ -41,11 +42,14 @@ class ClientsFindThread(ClientFindThread):
     """Several at once: takes what client_finder.find_many does, and `found`
     is {IP: ClientResult}."""
 
+    TASK = "Placing devices by MAC table"
+
     def _search(self, *args, **options) -> object:
         return client_finder.find_many(*args, **options)
 
 
 class SwitchScanThread(QThread):
+    TASK = "Topology scan"
     found = pyqtSignal(list)  # switch_scan.Found, whatever answered
     failed = pyqtSignal(str)
 

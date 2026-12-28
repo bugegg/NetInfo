@@ -12,6 +12,8 @@ from ..ping.engine import EngineOptions, PingEngine, PingTarget
 class EngineThread(QThread):
     """Owns one PingEngine for the duration of a ping session."""
 
+    TASK = "Ping"
+
     #: list[tuple[int, PingResult]] — emitted from this thread, queued to the GUI.
     results_ready = pyqtSignal(list)
     round_started = pyqtSignal(int)

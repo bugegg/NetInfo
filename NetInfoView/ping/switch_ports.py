@@ -753,8 +753,9 @@ def read_tables(session: Session, macs: bool = True) -> Tables:
 
 def _changed_ago(changed: tuple[int, bytes] | None, uptime_ticks: int) -> float | None:
     """Seconds since ifLastChange; None when it can't be told: no value, or
-    a change "after" sysUpTime (the 32-bit uptime wraps after 497 days)."""
-    if changed is None or not uptime_ticks or _int(changed) > uptime_ticks:
+    a change "after" sysUpTime (the 32-bit uptime wraps after 497 days), or
+    an uptime past those 32 bits, which isn't one."""
+    if changed is None or not 0 < uptime_ticks < 1 << 32 or _int(changed) > uptime_ticks:
         return None
     return (uptime_ticks - _int(changed)) / 100
 

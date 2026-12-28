@@ -275,9 +275,11 @@ optional sort-key override.
 ### 5.4 Ping history (lower pane, `model/history.py`)
 
 - A `deque` ring buffer of `HistoryRecord`s (timestamp, host, IP, status, RTT,
-  TTL, host key), capped at `max_accumulated_pings` (default 50,000, minimum 100).
+  TTL, bytes, sequence number, host key), capped at `max_accumulated_pings` (default 50,000, minimum 100).
   When the cap is reached, the oldest records are dropped.
-- Columns: Ping Time, Host Name, IP Address, Status, Ping Time (ms), TTL.
+- Columns: Ping Time, Host Name, IP Address, Status, Bytes, Seq, TTL, Ping Time (ms),
+  with the values `ping` prints: the reply's size with its ICMP header, the
+  host's own count of pings from 0 at each Start, and three decimals.
 - Recording modes: **every ping**, **status changes only** (the first result,
   then each success↔failure flip), or **failed pings only**.
 - The pane shows history **only for the hosts selected in the grid**. With

@@ -167,7 +167,7 @@ class IcmpPinger:
             return
         while True:
             try:
-                data, address = sock.recvfrom(2048)
+                data, address = sock.recvfrom(65535)
             except (BlockingIOError, InterruptedError):
                 return
             except OSError:
@@ -183,7 +183,8 @@ class IcmpPinger:
             future = self._pending.get(sequence)
             if future is None or future.done():
                 continue
-            future.set_result((icmp_type, icmp_code, ttl, address[0]))
+            size = len(data) - _ip_header_length(data)
+            future.set_result((icmp_type, icmp_code, ttl, address[0], size))
 
     async def ping(self, ip: str, timeout_ms: int, payload_size: int = 32) -> PingResult:
         """Send one echo request to ``ip`` and wait for its reply."""
@@ -204,7 +205,7 @@ class IcmpPinger:
                 return PingResult(_status_for_send_error(exc))
 
             try:
-                icmp_type, icmp_code, ttl, reply_ip = await asyncio.wait_for(
+                icmp_type, icmp_code, ttl, reply_ip, size = await asyncio.wait_for(
                     future, timeout_ms / 1000.0
                 )
             except asyncio.TimeoutError:
@@ -212,7 +213,7 @@ class IcmpPinger:
 
             rtt_ms = (time.perf_counter() - started) * 1000.0
             if icmp_type == ICMP_ECHO_REPLY:
-                return PingResult(PingStatus.SUCCEEDED, rtt_ms, reply_ip, ttl)
+                return PingResult(PingStatus.SUCCEEDED, rtt_ms, reply_ip, ttl, bytes=size)
             return PingResult(status_for_icmp(icmp_type, icmp_code), None, reply_ip, ttl)
         finally:
             self._pending.pop(sequence, None)

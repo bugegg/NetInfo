@@ -11,6 +11,8 @@ still running is asked to stop and waited for.
 from __future__ import annotations
 
 import time
+from collections import Counter
+from collections.abc import Iterable
 
 from PyQt6.QtCore import QCoreApplication, QThread
 
@@ -36,6 +38,14 @@ def track(thread: QThread) -> QThread:
 def any_running() -> bool:
     """True while some tracked worker thread (a scan, a test, ...) is busy."""
     return any(t.isRunning() for t in list(_running))
+
+
+def task_names(others: Iterable[QThread | None] = ()) -> list[str]:
+    """What the tracked threads and `others` still running are doing, by
+    their class's TASK: "Net Path", or "Reading switch ×3" for several."""
+    running = {t for t in (*_running, *others) if t is not None and t.isRunning()}
+    counts = Counter(getattr(t, "TASK", "Background task") for t in running)
+    return [name if n == 1 else f"{name} ×{n}" for name, n in sorted(counts.items())]
 
 
 def retire(thread: QThread) -> None:
