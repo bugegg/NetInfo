@@ -16,6 +16,7 @@ SNMPv2c GETBULK, else v1 GETNEXT, built by hand with ping/ber.py.
 
 from __future__ import annotations
 
+import ipaddress
 import random
 import re
 import socket
@@ -49,6 +50,8 @@ SYS_DESCR = (1, 3, 6, 1, 2, 1, 1, 1, 0)
 SYS_OBJECT_ID = (1, 3, 6, 1, 2, 1, 1, 2, 0)
 SYS_UPTIME = (1, 3, 6, 1, 2, 1, 1, 3, 0)
 SYS_NAME = (1, 3, 6, 1, 2, 1, 1, 5, 0)
+#: ipAdEntNetMask, indexed by the address: 4 bytes.
+IP_NET_MASK = (1, 3, 6, 1, 2, 1, 4, 20, 1, 3)
 
 IF_DESCR = (1, 3, 6, 1, 2, 1, 2, 2, 1, 2)
 IF_TYPE = (1, 3, 6, 1, 2, 1, 2, 2, 1, 3)
@@ -118,6 +121,7 @@ LAG_ATTACHED = (1, 2, 840, 10006, 300, 43, 1, 2, 1, 1, 13)
 
 LLDP_LOC_PORT_ID = (1, 0, 8802, 1, 1, 2, 1, 3, 7, 1, 3)
 LLDP_LOC_PORT_DESC = (1, 0, 8802, 1, 1, 2, 1, 3, 7, 1, 4)
+LLDP_REM_CHASSIS_ID = (1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 5)
 LLDP_REM_PORT_ID = (1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 7)
 LLDP_REM_PORT_DESC = (1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 8)
 LLDP_REM_SYS_NAME = (1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 9)
@@ -250,6 +254,8 @@ class Neighbor:
     platform: str = ""
     #: "LLDP", "CDP", or "LLDP, CDP" when both name it.
     protocol: str = ""
+    #: LLDP's ID of the device, mostly a MAC: tells apart those of one name.
+    chassis: str = ""
 
 
 @dataclass
@@ -280,6 +286,8 @@ class SwitchInfo:
     mac_table: list[MacEntry] = field(default_factory=list)
     #: Every LLDP / CDP neighbour, port by port.
     neighbors: list[Neighbor] = field(default_factory=list)
+    #: The networks it has an address in: "10.0.0.0/24".
+    networks: list[str] = field(default_factory=list)
     #: Why there's no answer; "" when the switch answered.
     error: str = ""
 
@@ -616,6 +624,7 @@ class Tables:
     lldp_loc_port_id: Rows = field(default_factory=dict)
     lldp_loc_port_desc: Rows = field(default_factory=dict)
     lldp_rem_sys_name: Rows = field(default_factory=dict)
+    lldp_rem_chassis_id: Rows = field(default_factory=dict)
     lldp_rem_port_id: Rows = field(default_factory=dict)
     lldp_rem_port_desc: Rows = field(default_factory=dict)
     cdp_device_id: Rows = field(default_factory=dict)
@@ -698,6 +707,7 @@ def read_tables(session: Session, macs: bool = True) -> Tables:
         ("base_port_if_index", BASE_PORT_IF_INDEX), ("pvid", DOT1Q_PVID),
         ("lldp_loc_port_id", LLDP_LOC_PORT_ID), ("lldp_loc_port_desc", LLDP_LOC_PORT_DESC),
         ("lldp_rem_sys_name", LLDP_REM_SYS_NAME), ("lldp_rem_port_id", LLDP_REM_PORT_ID),
+        ("lldp_rem_chassis_id", LLDP_REM_CHASSIS_ID),
         ("lldp_rem_port_desc", LLDP_REM_PORT_DESC), ("lag_attached", LAG_ATTACHED),
         ("lldp_rem_man_addr", LLDP_REM_MAN_ADDR), ("lldp_rem_sys_desc", LLDP_REM_SYS_DESC),
         ("if_stack", IF_STACK_STATUS),
@@ -743,8 +753,9 @@ def read_tables(session: Session, macs: bool = True) -> Tables:
 
 def _changed_ago(changed: tuple[int, bytes] | None, uptime_ticks: int) -> float | None:
     """Seconds since ifLastChange; None when it can't be told: no value, or
-    a change "after" sysUpTime (the 32-bit uptime wraps after 497 days)."""
-    if changed is None or not uptime_ticks or _int(changed) > uptime_ticks:
+    a change "after" sysUpTime (the 32-bit uptime wraps after 497 days), or
+    an uptime past those 32 bits, which isn't one."""
+    if changed is None or not 0 < uptime_ticks < 1 << 32 or _int(changed) > uptime_ticks:
         return None
     return (uptime_ticks - _int(changed)) / 100
 
@@ -933,6 +944,10 @@ def _add_lags_from_counters(t: Tables, ports: dict[int, PortInfo]) -> None:
         candidates = [port for port in candidates if not port.lag]
 
 
+#: The name of an LLDP neighbour that sends none: not one device's.
+NO_NAME = "?"
+
+
 def _add_neighbors(t: Tables, ports: dict[int, PortInfo],
                    bridge_to_if: dict[int, int]) -> list[Neighbor]:
     """Sets each port's neighbor (the first heard) and returns every
@@ -961,12 +976,12 @@ def _add_neighbors(t: Tables, ports: dict[int, PortInfo],
             continue
         remote = (_port_text(t.lldp_rem_port_desc.get(index))
                   or _port_text(t.lldp_rem_port_id.get(index)))
-        name = _text(cell) or "?"
+        name = _text(cell) or NO_NAME
         if not port.neighbor:
             port.neighbor = f"{name} ({remote})" if remote else name
         neighbor = Neighbor(port.if_index, port.name, name, remote,
                             platform=" ".join(_text(t.lldp_rem_sys_desc.get(index)).split()),
-                            protocol="LLDP")
+                            protocol="LLDP", chassis=_port_text(t.lldp_rem_chassis_id.get(index)))
         lldp[(index[1], index[2])] = neighbor
         found.append(neighbor)
     for index in t.lldp_rem_man_addr:
@@ -1266,6 +1281,19 @@ def format_rate(bps: float | None) -> str:
     return f"{bps:.0f} bps"
 
 
+def _networks(masks: Rows) -> list[str]:
+    networks = []
+    for index, (_, raw) in masks.items():
+        if len(index) == 4 and len(raw) == 4:
+            try:
+                network = ipaddress.IPv4Network(
+                    (".".join(map(str, index)), ".".join(map(str, raw))), strict=False)
+            except ValueError:
+                continue
+            networks.append(str(network))
+    return list(dict.fromkeys(networks))
+
+
 def fetch(ip: str, communities: list[str], timeout: float = DEFAULT_TIMEOUT,
           port: int = SNMP_PORT, macs: bool = True,
           cancelled: Callable[[], bool] | None = None) -> SwitchInfo:
@@ -1287,6 +1315,7 @@ def fetch(ip: str, communities: list[str], timeout: float = DEFAULT_TIMEOUT,
         info.descr = _text(session.get(SYS_DESCR))
         found = snmp_test.lookup_serial(ip, [session.community], timeout, port)
         info.serial, info.model = found if found else ("", "")
+        info.networks = _networks(session.walk(IP_NET_MASK))
         tables = read_tables(session, macs)
         info.ports = build_ports(tables)
         split_uplinks_by_model(info.ports, info.model)

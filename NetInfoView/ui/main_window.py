@@ -54,7 +54,7 @@ from ..ping.icmp import _IP_DONTFRAG
 from ..ping.usage import Usage
 from ..ping.network_interfaces import list_interfaces as list_network_interfaces
 from ..settings import DisplayMode, HistoryMode, Settings
-from . import fonts
+from . import fonts, threads
 from .dashboard import Dashboard, WindowThemer, apply_theme, theme_combo_popups
 from .add_hosts_dialog import AddHostsDialog
 from .app_update_thread import UpdateCheckThread, UpdateDownloadThread
@@ -199,7 +199,9 @@ class MainWindow(QMainWindow):
         self._dashboard = Dashboard(self, list_network_interfaces())
         self.setCentralWidget(self._dashboard)
 
-        self.statusBar().showMessage("0 devices")
+        #: What _update_status_text last showed, to tell it from a message.
+        self._status_text = "0 devices"
+        self.statusBar().showMessage(self._status_text)
         self._apply_view_settings()
 
         self._device_info_timer = QTimer(self)
@@ -210,6 +212,8 @@ class MainWindow(QMainWindow):
         self._usage_timer.timeout.connect(self._refresh_usage)
         self._usage_timer.start(USAGE_REFRESH_MS)
         #: Fires DEVICE_INFO_SOON_MS after a host first answers.
+        #: Stop ends the lookups too: none until the next Start.
+        self._device_info_stopped = False
         self._device_info_soon = QTimer(self)
         self._device_info_soon.setSingleShot(True)
         self._device_info_soon.timeout.connect(self._refresh_device_info)
@@ -261,7 +265,7 @@ class MainWindow(QMainWindow):
         self._history_view.verticalHeader().setVisible(False)
         self._history_view.verticalHeader().setDefaultSectionSize(20)
         self._history_view.horizontalHeader().setStretchLastSection(True)
-        for index, width in enumerate((150, 170, 130, 180, 110, 60)):
+        for index, width in enumerate((150, 170, 130, 180, 60, 60, 50, 110)):
             self._history_view.setColumnWidth(index, width)
 
         self._splitter = QSplitter(Qt.Orientation.Vertical)
@@ -885,7 +889,28 @@ class MainWindow(QMainWindow):
 
     def _set_host_tabs(self, names: list[str]) -> None:
         self.settings.host_tabs = "\n".join(dict.fromkeys(n for n in names if n))
+        # A filter goes with its tab.
+        modes = self._tab_display_modes()
+        self._save_tab_display_modes({n: m for n, m in modes.items() if n in names})
         self._dashboard.refresh_tabs()
+
+    def _tab_display_modes(self) -> dict[str, DisplayMode]:
+        """Each tab's own All / Online / Offline filter, by tab name."""
+        modes = {}
+        for line in self.settings.tab_display_modes.split("\n"):
+            mode, _, name = line.partition("\t")
+            if name and mode in DisplayMode._value2member_map_:
+                modes[name] = DisplayMode(mode)
+        return modes
+
+    def _save_tab_display_modes(self, modes: dict[str, DisplayMode]) -> None:
+        self.settings.tab_display_modes = "\n".join(
+            f"{mode.value}\t{name}" for name, mode in modes.items() if mode is not DisplayMode.ALL)
+
+    def _display_mode_for(self, tab: str | None) -> DisplayMode:
+        if tab is None:
+            return self.settings.display_mode
+        return self._tab_display_modes().get(tab, DisplayMode.ALL)
 
     def _adopt_groups(self) -> None:
         """A tab for every group the hosts carry (from a host-list file)."""
@@ -897,6 +922,7 @@ class MainWindow(QMainWindow):
     def show_host_tab(self, name: str | None) -> None:
         """Show only the hosts of tab `name`; None shows every host."""
         self._proxy.set_group(name)
+        self._apply_display_mode(self._display_mode_for(name))  # the tab's own filter
         self._dashboard.refresh_tabs()
         self._dashboard.refresh()
         self._update_status_bar()
@@ -936,6 +962,8 @@ class MainWindow(QMainWindow):
             if entry.group == old:
                 entry.group = new
                 self._model.refresh_row_for_key(entry.key)
+        modes = self._tab_display_modes()
+        self._save_tab_display_modes({new if n == old else n: m for n, m in modes.items()})
         self._set_host_tabs([new if n == old else n for n in self.host_tabs()])
         if self._proxy.group == old:
             self._proxy.set_group(new)
@@ -1179,7 +1207,7 @@ class MainWindow(QMainWindow):
             [c.decode() for c in snmp.communities()], self,
             device_lookup=self._device_for_mac,
             vendor_lookup=lambda mac: self._vendor_db.lookup(mac) or "",
-            settings=self.settings,
+            settings=self.settings, arp_sources=self._arp_sources,
         )
         window.community_typed.connect(self._use_snmp_community)
         window.show()
@@ -1200,6 +1228,7 @@ class MainWindow(QMainWindow):
             window = TopologyWindow(
                 ", ".join(hosts), [c.decode() for c in snmp.communities()], self,
                 settings=self.settings, open_switch_panel=self._switch_panel_for,
+                vendor_lookup=lambda mac: self._vendor_db.lookup(mac) or "",
             )
             window.community_typed.connect(self._use_snmp_community)
         elif hosts:
@@ -1211,14 +1240,26 @@ class MainWindow(QMainWindow):
             window.start()
         return window
 
-    def _switch_panel_for(self, ip: str) -> SwitchPanelWindow:
-        """The Switch Panel of one switch (a node of the Topology)."""
+    def _arp_sources(self, switches: list[str]) -> list[str]:
+        """Whose ARP tables have the IPs of what's on `switches`: the core
+        the Topology found last, the routers in Settings, and, as those may
+        be of another network, the usual gateways and the switches' own."""
+        known = snmp_arp.parse_routers(f"{self.settings.topology_core} {self.settings.snmp_arp_routers}")
+        guessed = snmp_arp.guess_gateways(switches) if self.settings.snmp_arp_auto else []
+        return list(dict.fromkeys(known + guessed + switches))
+
+    def _switch_panel_for(self, ip: str, communities: list[str],
+                          core: list[str]) -> SwitchPanelWindow:
+        """The Switch Panel of one switch (a node of the Topology), read with
+        the `communities` used there: they may not be those in Settings.
+        The IP addresses are from the ARP table of its `core`."""
         from ..ping import snmp
         window = SwitchPanelWindow(
-            ip, [c.decode() for c in snmp.communities()], self,
+            ip, communities or [c.decode() for c in snmp.communities()], self,
             device_lookup=self._device_for_mac,
             vendor_lookup=lambda mac: self._vendor_db.lookup(mac) or "",
             settings=self.settings,
+            arp_sources=lambda switches: core or self._arp_sources(switches),
         )
         window.community_typed.connect(self._use_snmp_community)
         window.show()
@@ -1484,6 +1525,7 @@ class MainWindow(QMainWindow):
         # tries again, and a sweep follows straight after each first answer.
         # Hosts already fully resolved are still left alone.
         self._device_info_attempts.clear()
+        self._device_info_stopped = False
         self._answered_keys.clear()
         targets = [entry.to_target() for entry in self._model.entries()]
         self._engine = EngineThread(targets, self._engine_options())
@@ -1536,6 +1578,9 @@ class MainWindow(QMainWindow):
         if self._engine is not None:
             self._engine.stop_pinging()
             self._freeze_graphs(time.time())
+            self._device_info_stopped = True
+            if self._device_info_thread is not None:
+                self._device_info_thread.stop()
 
     def _freeze_graphs(self, at: float | None) -> None:
         self._stopped_at = at
@@ -1573,6 +1618,8 @@ class MainWindow(QMainWindow):
                         rtt_ms=result.rtt_ms,
                         ttl=result.ttl,
                         key=key,
+                        bytes=result.bytes,
+                        seq=result.seq,
                     )
                 )
         self._model.apply_results(batch)
@@ -1614,6 +1661,8 @@ class MainWindow(QMainWindow):
         thread: doing it here once scanned a few hundred hosts made the
         whole app freeze every tick waiting on reverse-DNS timeouts.
         """
+        if self._device_info_stopped:
+            return
         if self._device_info_thread is not None:
             return  # previous sweep still running; skip this tick, don't pile up
         self._device_info_wanted = False
@@ -1748,10 +1797,20 @@ class MainWindow(QMainWindow):
             self._set_display_mode(DisplayMode.ALL)
 
     def _set_display_mode(self, mode: DisplayMode) -> None:
-        self._display_actions[mode].setChecked(True)
-        self.settings.display_mode = mode
-        self._proxy.set_display_mode(mode)
+        """Set the open tab's filter: each tab keeps its own."""
+        tab = self._proxy.group
+        if tab is None:
+            self.settings.display_mode = mode
+        else:
+            modes = self._tab_display_modes()
+            modes[tab] = mode
+            self._save_tab_display_modes(modes)
+        self._apply_display_mode(mode)
         self._update_status_bar()
+
+    def _apply_display_mode(self, mode: DisplayMode) -> None:
+        self._display_actions[mode].setChecked(True)
+        self._proxy.set_display_mode(mode)
 
     def _set_history_mode(self, mode: HistoryMode) -> None:
         self.settings.history_mode = mode
@@ -2071,7 +2130,23 @@ class MainWindow(QMainWindow):
             message += f" · {hidden} hidden by filter"
         if selected:
             message += f" · {selected} selected"
+        if tasks := self.running_tasks():
+            message += " · Running: " + ", ".join(tasks)
+        self._status_text = message
         self.statusBar().showMessage(message)
+
+    def running_tasks(self) -> list[str]:
+        """What the app is doing in the background, in any window; the
+        pinging itself is told apart."""
+        return threads.task_names((
+            self._mtu_thread, self._vendor_update_thread, self._update_check_thread,
+            self._update_download_thread, self._device_info_thread, *self._usage_threads))
+
+    def refresh_tasks(self) -> None:
+        """Keep the tasks in the status bar current, but leave a message
+        ("Copied 3 item(s)") there until it goes."""
+        if self.statusBar().currentMessage() in ("", self._status_text):
+            self._update_status_text()
 
     # -- shutdown ----------------------------------------------------------
 
@@ -2101,6 +2176,8 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         if app is not None and self._window_themer is not None:
             app.removeEventFilter(self._window_themer)
+        if self._device_info_thread is not None:
+            self._device_info_thread.stop()  # waited for below
         if self._engine is not None:
             self._engine.stop_pinging()
             self._engine.wait(3000)

@@ -134,6 +134,10 @@ def test_columns_menu_retains_access_to_every_existing_column(window):
     assert window._table.isColumnHidden(index)
     next(a for a in button.menu().actions() if a.text() == 'Open Ports').trigger()
     assert not window._table.isColumnHidden(index)
+    # At the right end of the grid's header, and on a right-click of the grid's header.
+    header = window._table.horizontalHeader()
+    assert button.parent() is header
+    assert header.contextMenuPolicy() == Qt.ContextMenuPolicy.CustomContextMenu
 
 
 def test_latency_axis_ticks_are_whole_numbers_and_labels_fit():
@@ -203,7 +207,6 @@ def test_hostname_fills_spare_width_and_can_still_be_resized(window):
     window.hide()
 
 
-
 def test_the_added_host_column_is_not_offered(window):
     from PyQt6.QtWidgets import QToolButton
     from NetInfoView.ui.dashboard import column_index
@@ -242,7 +245,6 @@ def test_open_ports_are_listed_one_per_line(window):
     shown = window._dashboard.overview_fields['Open ports'].text()
     assert shown == open_ports_html(['53/udp', 139, 445])
     assert shown.count('<tr>') == 3
-
 
 
 def test_open_ports_are_named_by_their_service():
@@ -284,7 +286,6 @@ def test_devices_opens_add_hosts(window):
         assert action in window._table.actions()
     # Off the menu; Ctrl+I still opens it.
     assert window.action_properties in window.actions()
-
 
 
 def test_right_click_menu_keeps_only_host_actions_and_view_toggles(window):
@@ -418,27 +419,21 @@ def test_latency_chart_scrolls_back_through_history_and_no_further(window):
     assert chart.offset == 0
 
 
-def test_status_dot_blinks_while_busy_and_is_grey_when_idle(window, monkeypatch):
+def test_status_dot_is_green_while_busy_else_red_and_never_blinks(window, monkeypatch):
     d = window._dashboard
     monkeypatch.setattr(d, "_network_text", lambda: ("Local network", "10.0.0.5"))
     busy = [False]
     monkeypatch.setattr(d, "busy", lambda: busy[0])
     d.refresh()
-    assert d.connection_dot.objectName() == "dotIdle" and not d.blink_timer.isActive()
-
+    assert d.connection_dot.objectName() == "dotOffline"
     busy[0] = True
     d.refresh()
-    assert d.blink_timer.isActive() and d.connection_dot.objectName() == "dotOnline"
-    d._blink()
-    assert d.connection_dot.objectName() == "dotBlinkOff"
-    d._blink()
     assert d.connection_dot.objectName() == "dotOnline"
-
-    # The task ends between refreshes: the next blink settles on idle.
-    busy[0] = False
-    d._blink()
-    assert d.connection_dot.objectName() == "dotIdle" and not d.blink_timer.isActive()
-
+    with monkeypatch.context() as m:
+        m.setattr(window, "_engine", object())
+        for _ in range(2):
+            d._blink()  # the grid's dots only
+            assert d.connection_dot.objectName() == "dotOnline"
     monkeypatch.setattr(d, "_network_text", lambda: ("No network", ""))
     d.refresh()
     assert d.connection_dot.objectName() == "dotOffline"
@@ -448,11 +443,43 @@ def test_busy_counts_pinging_and_worker_threads(window, monkeypatch):
     from NetInfoView.ui import threads
 
     d = window._dashboard
-    monkeypatch.setattr(threads, "any_running", lambda: False)
+    monkeypatch.setattr(threads, "_running", set())
     window._engine = None
     assert not d.busy()
-    monkeypatch.setattr(threads, "any_running", lambda: True)
+    monkeypatch.setattr(threads, "_running", {_Running("Net Path")})
     assert d.busy()
+
+
+class _Running:
+    """A worker thread that's busy."""
+
+    def __init__(self, task):
+        self.TASK = task
+
+    def isRunning(self):
+        return True
+
+
+def test_status_bar_names_the_running_tasks(window, monkeypatch):
+    from NetInfoView.ui import threads
+
+    bar, tick = window.statusBar(), window._dashboard._tick
+    window.show()
+    running = {_Running("Reading switch"), _Running("Reading switch"), _Running("Net Path")}
+    monkeypatch.setattr(threads, "_running", running)
+    monkeypatch.setattr(window, "_device_info_thread", _Running("Device info lookup"))
+    tick()
+    assert bar.currentMessage() == (
+        "0 devices · Stopped · Running: Device info lookup, Net Path, Reading switch ×2")
+    bar.showMessage("Copied 3 item(s)", 3000)
+    running.clear()
+    tick()  # a message stays until it goes
+    assert bar.currentMessage() == "Copied 3 item(s)"
+    bar.clearMessage()
+    window._device_info_thread = None
+    tick()
+    assert bar.currentMessage() == "0 devices · Stopped"
+    window.hide()
 
 
 def test_right_click_dns_check_checks_the_selected_host(window, monkeypatch):
@@ -507,3 +534,35 @@ def test_native_widgets_follow_app_theme_not_system(window):
         if hints.colorScheme() == Qt.ColorScheme.Unknown:
             pytest.skip("this Qt platform (offscreen in CI) has no color scheme")
         assert hints.colorScheme() == scheme
+
+
+def test_online_hosts_dots_blink_while_pinging(window, monkeypatch):
+    from PyQt6.QtCore import QRectF
+    from PyQt6.QtGui import QColor, QImage, QPainter
+
+    from NetInfoView.ui.dashboard import draw_badge
+    d = window._dashboard
+    monkeypatch.setattr(d, "_network_text", lambda: ("Local network", "10.0.0.5"))
+    monkeypatch.setattr(window, "_engine", None)
+    d.refresh()
+    assert d.status_delegate.dot_on and not d.blink_timer.isActive()
+    with monkeypatch.context() as m:
+        m.setattr(window, "_engine", object())
+        d.refresh()
+        assert d.blink_timer.isActive()
+        d._blink()
+        assert not d.status_delegate.dot_on
+        d._blink()
+        assert d.status_delegate.dot_on
+        d._blink()
+    d.refresh()  # stopped at a faint moment: back on
+    assert d.status_delegate.dot_on and not d.blink_timer.isActive()
+
+    def dot(on):
+        image = QImage(100, 30, QImage.Format.Format_RGB32)
+        image.fill(QColor("white"))
+        painter = QPainter(image)
+        draw_badge(painter, QRectF(0, 0, 100, 30), "Online", "#dcf6e4", "#15803d", dot_on=on)
+        painter.end()
+        return image.pixelColor(10, 15)
+    assert dot(True).name() == "#15803d" and dot(False).lightness() > dot(True).lightness() + 80

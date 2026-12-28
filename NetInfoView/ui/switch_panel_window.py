@@ -51,7 +51,7 @@ from .switch_panel_widgets import (
     ChipField, CommunityField, FloatingCard, PortChip, Tab, TagDelegate, WrapText, square,
 )
 from .topology_widgets import Pill, field
-from ..ping import snmp, switch_ports
+from ..ping import snmp, snmp_arp, switch_ports
 from ..ping.switch_ports import (
     CONNECTED, DISABLED, ERROR, NOT_CONNECTED, STATE_LABELS, STORM, UPLINK, PortInfo, SwitchInfo,
 )
@@ -224,7 +224,8 @@ def is_hub(port: PortInfo) -> bool:
 #: sysDescr, CDP's platform), when its name doesn't say.
 _PLATFORM_KINDS: list[tuple[str, re.Pattern]] = [
     ("phone", re.compile(r"phone|\bcp-\d|\bsep[0-9a-f]{12}\b", re.I)),
-    ("ap", re.compile(r"\bair-|aironet|access.?point|cisco ap software|\bcw?91\d\d|\bmr\d{2}\b|\bap\d+g\d",
+    ("ap", re.compile(r"\bair-|aironet|access.?point|cisco ap software|\bcw?91\d\d|\bmr\d{2}\b|\bap\d+g\d"
+                      r"|\brg-[er]?ap",  # Ruijie / Reyee: RG-RAP2200(E), RG-AP820
                       re.I)),
     ("firewall", re.compile(r"\basa\b|firepower|fortigate|fortios|pan-os|palo.?alto", re.I)),
     ("router", re.compile(r"\bisr\d|\basr\d|\bc8[0-9]{3}|routeros|router", re.I)),
@@ -271,8 +272,12 @@ def device_kind(port: PortInfo, vendor_of: Callable[[str], str]) -> str:
 
 
 #: The MAC table's columns.
-MAC_COLUMNS = ("Switch", "Port", "VLAN", "MAC address", "Device", "Vendor", "Port description")
-SWITCH_COLUMN, PORT_COLUMN, MAC_COLUMN = 0, 1, 3
+MAC_COLUMNS = ("Switch", "Port", "VLAN", "IP address", "MAC address", "Device", "Vendor",
+               "Port description")
+SWITCH_COLUMN, PORT_COLUMN, IP_COLUMN, MAC_COLUMN = 0, 1, 3, 4
+#: The core's ARP table is read again this often (seconds), and a MAC with
+#: more addresses than this (a router) shows the first ones and a count.
+ARP_SECONDS, MOST_IPS = 60, 2
 BANDWIDTH_COLUMNS = ("Switch", "Port", "Port description", "Speed", "In", "Out", "Utilization")
 BROADCAST_COLUMNS = ("Switch", "Port", "Port description", "Broadcasts in", "Status")
 #: The tabs' names, and what they're cut to in a page narrower than this: the
@@ -351,6 +356,9 @@ class MacFilter(QSortFilterProxyModel):
             text = str(model.index(row, column, parent).data() or "").lower()
             if self._text in text:
                 return True
+            if column == IP_COLUMN and self._text in (
+                    model.index(row, column, parent).data(Qt.ItemDataRole.UserRole + 1) or ""):
+                return True  # one of those its cell has no room for
             if column == MAC_COLUMN and self._digits and self._digits in _mac_digits(text):
                 return True
         return False
@@ -364,6 +372,7 @@ class MacFilter(QSortFilterProxyModel):
 
 
 class SwitchPanelThread(QThread):
+    TASK = "Reading switch"
     done = pyqtSignal(object)  # SwitchInfo
 
     def __init__(self, ip: str, communities: list[str], macs: bool = True) -> None:
@@ -389,6 +398,44 @@ class SwitchPanelThread(QThread):
         self.done.emit(info)
 
 
+class ArpThread(QThread):
+    """Reads the ARP tables of `routers`, [(address, communities)]: `done`
+    is {MAC: its IPs in order}."""
+
+    TASK = "Router ARP lookup"
+    done = pyqtSignal(object)
+
+    def __init__(self, routers: list[tuple[str, list[str]]]) -> None:
+        super().__init__()
+        self._routers = routers
+        self._stopped = False
+
+    def stop(self) -> None:
+        """Call it off: it ends after the router and community it's on."""
+        self._stopped = True
+
+    def run(self) -> None:
+        found: dict[str, set[str]] = {}
+        try:
+            for router, communities in self._routers:
+                entries: dict[str, str] = {}
+                for community in communities:
+                    if self._stopped:
+                        return
+                    entries = snmp_arp.table(router, community)
+                    if entries:
+                        break
+                for ip, mac in entries.items():
+                    found.setdefault(mac, set()).add(ip)
+        except Exception:  # noqa: BLE001 - escaping run() aborts the app
+            pass  # what was read is still good
+        self.done.emit({mac: sorted(ips, key=_ip_key) for mac, ips in found.items()})
+
+
+def _ip_key(ip: str) -> tuple[int, ...]:
+    return tuple(map(int, ip.split(".")))
+
+
 #: A modular chassis, whose members are line-card slots, not stacked switches:
 #: Catalyst 4500/6500/6800, 9400/9600.
 _CHASSIS = re.compile(r"C4[05]\d\dR|C6[5-8]\d\d|C9[46]\d\dR?|C9[46]0[0-9]", re.I)
@@ -399,6 +446,7 @@ def member_word(model: str) -> str:
 
 
 class CounterPollThread(QThread):
+    TASK = "Port traffic"
     done = pyqtSignal(str, int, object)  # ip, ifIndex, (octets in, octets out) or None
 
     def __init__(self, ip: str, community: str, version: int, if_index: int) -> None:
@@ -580,6 +628,7 @@ def line_mark(color: str) -> QFrame:
 
 
 class StatusPollThread(QThread):
+    TASK = "Port status"
     done = pyqtSignal(str, object)  # ip, {ifIndex: switch_ports.PortStatus}
 
     def __init__(self, ip: str, community: str, version: int) -> None:
@@ -591,6 +640,7 @@ class StatusPollThread(QThread):
 
 
 class InventoryThread(QThread):
+    TASK = "Switch inventory"
     done = pyqtSignal(str, object)  # ip, [switch_ports.Part], or None without an answer
 
     def __init__(self, ip: str, community: str, version: int) -> None:
@@ -1115,7 +1165,10 @@ class SwitchPanelWindow(QWidget):
 
     def __init__(self, ip: str = "", communities: list[str] | None = None,
                  parent: QWidget | None = None, device_lookup: DeviceLookup | None = None,
-                 vendor_lookup: Callable[[str], str] | None = None, settings=None) -> None:
+                 vendor_lookup: Callable[[str], str] | None = None, settings=None,
+                 arp_sources: Callable[[list[str]], list[str]] | None = None) -> None:
+        """`arp_sources` gives, for the switches shown, whose ARP tables have
+        the IPs of the MACs behind them: the core's."""
         super().__init__(parent, Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle(f"Switch Panel — {ip}" if ip else "Switch Panel")
@@ -1128,6 +1181,10 @@ class SwitchPanelWindow(QWidget):
         self._communities = communities or ["public"]
         self._device_lookup = device_lookup or (lambda mac: "")
         self._vendor_lookup = vendor_lookup or (lambda mac: "")
+        self._arp_sources = arp_sources
+        self._arp: dict[str, list[str]] = {}
+        self._arp_thread: ArpThread | None = None
+        self._arp_at = -math.inf
         #: The switches shown, by address, in the order typed.
         self.sections: dict[str, SwitchSection] = {}
         #: The switch whose port is selected (else the first).
@@ -1398,7 +1455,7 @@ class SwitchPanelWindow(QWidget):
         # -- MAC address table card (every switch's) -----------------------------
         self.mac_search = QLineEdit()
         self.mac_search.setObjectName("search")
-        self.mac_search.setPlaceholderText("Search MAC, switch, port, VLAN, device or vendor")
+        self.mac_search.setPlaceholderText("Search IP, MAC, switch, port, VLAN, device or vendor")
         self.mac_search.setClearButtonEnabled(True)
         self._search_icon = QAction(self.mac_search)
         self.mac_search.addAction(self._search_icon, QLineEdit.ActionPosition.LeadingPosition)
@@ -1431,7 +1488,7 @@ class SwitchPanelWindow(QWidget):
         header_view.setStretchLastSection(True)
         header_view.setHighlightSections(False)
         header_view.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        for column, width in enumerate((170, 130, 80, 200, 200, 190)):
+        for column, width in enumerate((170, 130, 80, 150, 200, 200, 190)):
             header_view.resizeSection(column, width)
         header_view.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.mac_view.setColumnHidden(SWITCH_COLUMN, True)  # until there are two
@@ -1974,6 +2031,9 @@ class SwitchPanelWindow(QWidget):
             if section.info is None:
                 section.subtitle.setText(f"{ip} · reading over SNMP…")
             self._read(section, changed)
+        if changed:
+            self._arp_at = -math.inf
+        self._read_arp()
         self._update_status()
         if added is not None:  # show the new panel, at the bottom
             QTimer.singleShot(0, lambda: self._reveal(added))
@@ -2034,13 +2094,15 @@ class SwitchPanelWindow(QWidget):
     def _keep_scroll(self) -> Callable[[], None]:
         """Note where the page and the MAC table are scrolled; the returned
         function puts them back (a refresh must not jump to the top)."""
-        bars = [self._page.verticalScrollBar(), self.mac_view.verticalScrollBar()]
-        values = [bar.value() for bar in bars]
+        # The views, not their bars: those are Qt's own, and PyQt isn't told
+        # when they're deleted.
+        views = [self._page, self.mac_view]
+        values = [view.verticalScrollBar().value() for view in views]
 
         def restore() -> None:
             try:
-                for bar, value in zip(bars, values):
-                    bar.setValue(value)
+                for view, value in zip(views, values):
+                    view.verticalScrollBar().setValue(value)
             except RuntimeError:  # the window closed meanwhile
                 pass
         return restore
@@ -2084,6 +2146,7 @@ class SwitchPanelWindow(QWidget):
                 self._forget_port()
                 self._drop_port_of(info.ip)
         section.last_full = time.monotonic()
+        self._read_arp()
         self._restart_live()
 
     def _update_counts(self) -> None:
@@ -2282,6 +2345,31 @@ class SwitchPanelWindow(QWidget):
 
     # --- MAC table ---
 
+    def _read_arp(self) -> None:
+        """Read the core's ARP table, unless that was done just now."""
+        if (self._arp_sources is None or self._arp_thread is not None
+                or time.monotonic() - self._arp_at < ARP_SECONDS):
+            return
+        self._arp_at = time.monotonic()
+        routers = [(ip, self._communities_for(ip, self._communities))
+                   for ip in self._arp_sources(list(self.sections))]
+        if not routers:
+            return
+        self._arp_thread = track(ArpThread(routers))
+        self._arp_thread.done.connect(self._arp_read)
+        self._arp_thread.start()
+
+    def _arp_read(self, arp: dict[str, list[str]]) -> None:
+        thread, self._arp_thread = self._arp_thread, None
+        if thread is not None:
+            retire(thread)
+        if not arp or arp == self._arp:
+            return  # no answer this time: what was read before still stands
+        self._arp = arp
+        restore = self._keep_scroll()
+        self._fill_macs()
+        restore()
+
     def _fill_macs(self) -> None:
         self.mac_view.setSortingEnabled(False)
         self.mac_model.removeRows(0, self.mac_model.rowCount())
@@ -2294,8 +2382,10 @@ class SwitchPanelWindow(QWidget):
             order = {port.if_index: n for n, port in enumerate(info.ports + info.lags)}
             for entry in info.mac_table:
                 port_order = (order.get(entry.if_index, len(order)), entry.if_index)
+                ips = self._arp.get(entry.mac, [])
+                more = f" +{len(ips) - MOST_IPS}" if len(ips) > MOST_IPS else ""
                 cells = [section.name, entry.port, "" if entry.vlan is None else str(entry.vlan),
-                         entry.mac, self._device_lookup(entry.mac) or "—",
+                         ", ".join(ips[:MOST_IPS]) + more or "—", entry.mac, self._device_lookup(entry.mac) or "—",
                          self._vendor_lookup(entry.mac) or "—", aliases.get(entry.if_index, "")]
                 items = [QStandardItem(text) for text in cells]
                 items[SWITCH_COLUMN].setData((switch_order, *port_order), Qt.ItemDataRole.UserRole)
@@ -2303,7 +2393,10 @@ class SwitchPanelWindow(QWidget):
                 items[PORT_COLUMN].setData((*port_order, switch_order), Qt.ItemDataRole.UserRole)
                 items[PORT_COLUMN].setData(entry.if_index, Qt.ItemDataRole.UserRole + 1)
                 items[2].setData(entry.vlan if entry.vlan is not None else -1, Qt.ItemDataRole.UserRole)
-                for item in items[1:4]:
+                items[IP_COLUMN].setData(_ip_key(ips[0]) if ips else (256,), Qt.ItemDataRole.UserRole)
+                items[IP_COLUMN].setData(" ".join(ips), Qt.ItemDataRole.UserRole + 1)
+                items[IP_COLUMN].setToolTip("\n".join(ips[:40]) if len(ips) > 1 else "")
+                for item in items[1:5]:
                     item.setFont(mono)
                 self.mac_model.appendRow(items)
         self.mac_view.setSortingEnabled(True)
@@ -3141,6 +3234,11 @@ class SwitchPanelWindow(QWidget):
     def closeEvent(self, event) -> None:
         self._poll_timer.stop()
         self._graph_timer.stop()
+        if self._arp_thread is not None:
+            self._arp_thread.done.disconnect()
+            self._arp_thread.stop()
+            retire(self._arp_thread)
+            self._arp_thread = None
         for section in self.sections.values():
             self._stop_threads(section)
         if self._graph_thread is not None:

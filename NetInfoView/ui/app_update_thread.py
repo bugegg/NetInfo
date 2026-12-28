@@ -10,6 +10,7 @@ from ..app_update import AppUpdateError, Release, download_and_extract, fetch_la
 
 
 class UpdateCheckThread(QThread):
+    TASK = "Update check"
     found = pyqtSignal(object)  # Release
     failed = pyqtSignal(str)
 
@@ -25,6 +26,7 @@ class UpdateCheckThread(QThread):
 
 
 class UpdateDownloadThread(QThread):
+    TASK = "Update download"
     downloaded = pyqtSignal(object)  # Path of the new .app
     failed = pyqtSignal(str)
 

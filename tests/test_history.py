@@ -86,3 +86,11 @@ def test_proxy_keeps_the_right_records_through_eviction():
     ]
     model.clear()
     assert proxy.rowCount() == 0
+
+
+def test_cells_read_as_ping_prints_them():
+    ok = HistoryRecord(0.0, "dns", "8.8.8.8", PingStatus.SUCCEEDED, 118.9, 115, key=1, bytes=64, seq=0)
+    lost = HistoryRecord(1.0, "dns", "8.8.8.8", PingStatus.TIMEOUT, None, None, key=1, seq=1)
+    model, _ = _proxy_with_records(ok, lost)
+    rows = [[model.index(row, column).data() for column in range(3, model.columnCount())] for row in (0, 1)]
+    assert rows == [["Succeeded", "64", "0", "115", "118.900"], ["Request Timeout", "", "1", "", ""]]

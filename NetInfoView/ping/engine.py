@@ -106,6 +106,8 @@ class PingEngine:
         self._semaphore = asyncio.Semaphore(self._options.max_concurrent)
         self._pending_batch: ResultBatch = []
         self._in_flight: set[int] = set()
+        #: target key -> how many times it has been pinged this run.
+        self._sent: dict[int, int] = {}
         self._dns_cache: dict[str, str] = {}
         #: target key -> (when its ports were last tried, the open port found).
         self._tcp_fallback: dict[int, tuple[float, int | None]] = {}
@@ -140,6 +142,7 @@ class PingEngine:
     async def run(self) -> None:
         """Ping every target on the interval until :meth:`stop` or the ping limit."""
         self._stop_event = asyncio.Event()
+        self._sent.clear()
         self._rounds_done = 0
         self._pinger.open()
         self._pinger.configure(ttl=self._options.ttl, dont_fragment=self._options.dont_fragment)
@@ -186,7 +189,9 @@ class PingEngine:
             if target.key in self._in_flight:
                 continue
             self._in_flight.add(target.key)
-            task = asyncio.create_task(self._ping_target(target))
+            seq = self._sent.get(target.key, 0)
+            self._sent[target.key] = seq + 1
+            task = asyncio.create_task(self._ping_target(target, seq))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
@@ -194,15 +199,16 @@ class PingEngine:
         if self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
 
-    async def _ping_target(self, target: PingTarget) -> None:
+    async def _ping_target(self, target: PingTarget, seq: int = 0) -> None:
         try:
             async with self._semaphore:
                 result = await self._ping_once(target)
+            result.seq = seq
             self._pending_batch.append((target.key, result))
         except asyncio.CancelledError:
             raise
         except Exception:
-            self._pending_batch.append((target.key, PingResult(PingStatus.GENERAL_FAILURE)))
+            self._pending_batch.append((target.key, PingResult(PingStatus.GENERAL_FAILURE, seq=seq)))
         finally:
             self._in_flight.discard(target.key)
 

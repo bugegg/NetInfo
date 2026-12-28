@@ -3,9 +3,10 @@ the status pill and a device's list of neighbours."""
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
-from PyQt6.QtWidgets import QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import (QBoxLayout, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel,
+                             QVBoxLayout, QWidget)
 
 from . import fonts, glyphs
 
@@ -122,14 +123,61 @@ class Pill(QLabel):
                                                        room.width()))
 
 
+class Toolbar(QFrame):
+    """The diagram's buttons, `left` and `right`: on two rows when there
+    isn't room for one, rather than keep the diagram wide."""
+
+    def __init__(self, left: QWidget, right: QWidget) -> None:
+        super().__init__()
+        self.setObjectName("toolbar")
+        self._halves = left, right
+        self._layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
+        self._layout.setContentsMargins(12, 10, 12, 10)
+        self._layout.setSpacing(8)
+        self._layout.addWidget(left, 0, Qt.AlignmentFlag.AlignLeft)
+        self._layout.addWidget(right, 0, Qt.AlignmentFlag.AlignRight)
+
+    @property
+    def wrapped(self) -> bool:
+        return self._layout.direction() == QBoxLayout.Direction.TopToBottom
+
+    def minimumSizeHint(self) -> QSize:
+        margins = self._layout.contentsMargins()
+        widest = max(half.minimumSizeHint().width() for half in self._halves)
+        return QSize(widest + margins.left() + margins.right(), super().minimumSizeHint().height())
+
+    def event(self, event) -> bool:
+        done = super().event(event)
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.LayoutRequest):
+            self._fit()
+        return done
+
+    def _fit(self) -> None:
+        margins = self._layout.contentsMargins()
+        one_row = (sum(half.sizeHint().width() for half in self._halves) + self._layout.spacing()
+                   + margins.left() + margins.right())
+        wrap = one_row > self.width()
+        if wrap != self.wrapped:
+            self._layout.setDirection(QBoxLayout.Direction.TopToBottom if wrap
+                                      else QBoxLayout.Direction.LeftToRight)
+            self.updateGeometry()
+
+
 class _Row(QWidget):
+    """The links to one neighbour: this device's name (if `own` is
+    given), a line with both ports for each link, and the neighbour's name;
+    the names only once."""
     clicked = pyqtSignal()
 
-    def __init__(self, name: str, port: str, tip: str, last: bool) -> None:
+    def __init__(self, name: str, ports: list[tuple[str, str]], own: str, tip: str) -> None:
         super().__init__()
-        self._name, self._port, self._last = name, port, last
+        #: Each link's port here, and the neighbour's.
+        self._name, self.ports, self.own = name, ports, own
+        #: The longest own port, and port and name of the neighbours, in the
+        #: list, so the arrows and the names line up.
+        self.widest = "", "", name
         self.colors = {"ink": "#0f172a", "muted": "#64748b", "border": "#e2e8f0", "hover": "#f1f5f9"}
-        self.setFixedHeight(34)
+        self.setFixedHeight(28 if len(ports) == 1 else 20 * len(ports) + 8)
         self.setToolTip(tip)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
@@ -142,55 +190,119 @@ class _Row(QWidget):
         c, painter = self.colors, QPainter(self)
         if self.underMouse():
             painter.fillRect(self.rect().adjusted(1, 1, -1, -1), QColor(c["hover"]))
-        if not self._last:
-            painter.setPen(QColor(c["border"]))
-            painter.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
-        room = self.rect().adjusted(12, 0, -12, 0)
-        middle = Qt.AlignmentFlag.AlignVCenter
+        room = QRectF(self.rect()).adjusted(10, 0, -10, 0)
         port_font = fonts.mono(QFont(self.font()))
-        port_font.setPixelSize(11)
-        port_w = QFontMetricsF(port_font).horizontalAdvance(self._port)
-        painter.setFont(port_font)
-        painter.setPen(QColor(c["muted"]))
-        painter.drawText(room, int(Qt.AlignmentFlag.AlignRight | middle), self._port)
+        port_font.setPixelSize(10)
+        metrics = QFontMetricsF(port_font)
         font = QFont(self.font())
+        font.setPixelSize(12)
         font.setWeight(QFont.Weight.Medium)
-        painter.setFont(font)
-        painter.setPen(QColor(c["ink"]))
-        name = QFontMetricsF(font).elidedText(self._name, Qt.TextElideMode.ElideRight,
-                                              room.width() - port_w - 10)
-        painter.drawText(room, int(Qt.AlignmentFlag.AlignLeft | middle), name)
+        names = QFontMetricsF(font)
+        # Five columns, each as wide as its longest text: the ports whole if
+        # they aren't too long, the names sharing the rest. What's left over
+        # goes evenly on both sides of the ports.
+        least = 8
+        most = room.width() * 0.22
+        mine_w, port_w = (min(most, metrics.horizontalAdvance(port) + 1) for port in self.widest[:2])
+        arrow_w = metrics.horizontalAdvance(" ↔ ")
+        rest = room.width() - mine_w - arrow_w - port_w - 2 * least
+        own_w, name_w = (names.horizontalAdvance(name) + 2 for name in (self.own, self.widest[2]))
+        if own_w + name_w > rest:
+            own_w = min(own_w, max(rest / 2, rest - name_w))
+            name_w = rest - own_w
+        gap = least + max(0.0, rest - own_w - name_w) / 2
+        if not self.own:  # the ports first, and the name in all that's left
+            own_w, gap = -14.0, 14.0
+            name_w = room.width() - mine_w - arrow_w - port_w - gap
+        ink, muted = QColor(c["ink"]), QColor(c["muted"])
+        left, right, center = (Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignRight,
+                               Qt.AlignmentFlag.AlignHCenter)
+        end, middle = Qt.TextElideMode.ElideRight, Qt.TextElideMode.ElideMiddle
+        line = (self.height() - 8) / len(self.ports)
+
+        def write(text: str, x: float, width: float, text_font: QFont, color: QColor,
+                  align: Qt.AlignmentFlag, elide: Qt.TextElideMode, row: int | None = None) -> None:
+            """In the middle of the height, or of the ports' `row`."""
+            y, height = (0, self.height()) if row is None else (4 + row * line, line)
+            painter.setFont(text_font)
+            painter.setPen(color)
+            painter.drawText(QRectF(x, y, width, height), int(align | Qt.AlignmentFlag.AlignVCenter),
+                             QFontMetricsF(text_font).elidedText(text, elide, width))
+        mine_x = room.left() + own_w + gap
+        if self.own:
+            write(self.own, room.left(), own_w, font, ink, left, end)
+        for row, (mine, theirs) in enumerate(self.ports):
+            write(mine, mine_x, mine_w, port_font, ink, right, middle, row)
+            write("↔", mine_x + mine_w, arrow_w, port_font, muted, center, end, row)
+            write(theirs, mine_x + mine_w + arrow_w, port_w, port_font, muted, left, middle, row)
+        write(self._name, mine_x + mine_w + arrow_w + port_w + gap, name_w, font, ink, left, end)
 
 
-class NeighborList(QFrame):
-    """What a device is linked to, a row per link; a click goes there."""
+class NeighborList(QWidget):
+    """What a device is linked to, in sets with a title and a frame
+    for each neighbour; a click goes there."""
 
     picked = pyqtSignal(str)  # node id
 
-    def __init__(self) -> None:
+    def __init__(self, show_own: bool = True) -> None:
         super().__init__()
-        self.setObjectName("neighbors")
+        #: Whether the rows start with the name of the device they're of;
+        #: the tooltips always do.
+        self._show_own = show_own
         self.colors: dict[str, str] = {}
         #: (node id, its name, this end's port, the other end's).
         self.links: list[tuple[str, str, str, str]] = []
         self._rows: list[_Row] = []
+        self._parts: list[QWidget] = []  # the sets' titles and frames
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
-        self._layout.setSpacing(0)
+        self._layout.setSpacing(5)
 
-    def set_links(self, links: list[tuple[str, str, str, str]]) -> None:
-        self.links = links
+    def set_links(self, sets: list[tuple[str, list[tuple[str, str, str, str]]]], own: str = "") -> None:
+        """Each set's title and links; `own` is the name of the device
+        they're the links of."""
+        self.links = [link for _, links in sets for link in links]
+        for part in self._parts:
+            self._layout.removeWidget(part)
+            part.hide()
+            part.deleteLater()
+        self._parts, self._rows = [], []
+        for title, links in sets:
+            label = QLabel(title)
+            label.setObjectName("setTitle")
+            if self._parts:
+                label.setContentsMargins(0, 7, 0, 0)
+            self._add(label)
+            for node_id in dict.fromkeys(link[0] for link in links):
+                self._add(self._card([link for link in links if link[0] == node_id], own))
+        names = QFontMetricsF(self.font())
+        ports = [pair for row in self._rows for pair in row.ports]
+        widest = (max((mine for mine, _ in ports), key=len, default=""),
+                  max((theirs for _, theirs in ports), key=len, default=""),
+                  max((row._name for row in self._rows), key=names.horizontalAdvance, default=""))
         for row in self._rows:
-            self._layout.removeWidget(row)
-            row.hide()
-            row.deleteLater()
-        self._rows = []
-        for i, (node_id, name, mine, theirs) in enumerate(links):
-            row = _Row(name, mine or "?", f"{mine or '?'} ↔ {name} {theirs}".strip(), i == len(links) - 1)
-            row.colors.update({k: v for k, v in self.colors.items() if k in row.colors})
-            row.clicked.connect(lambda n=node_id: self.picked.emit(n))
-            self._layout.addWidget(row)
-            self._rows.append(row)
+            row.widest = widest
+
+    def _add(self, part: QWidget) -> None:
+        self._layout.addWidget(part)
+        self._parts.append(part)
+
+    def _card(self, links: list[tuple[str, str, str, str]], own: str) -> QFrame:
+        """One neighbour's frame, with every link to it."""
+        card = QFrame()
+        card.setObjectName("neighbors")
+        rows = QVBoxLayout(card)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(0)
+        node_id, name = links[0][:2]
+        ports = [(mine or "?", theirs or "?") for _, _, mine, theirs in links]
+        row = _Row(name, ports, own if self._show_own else "", "\n".join(f"{own} {mine} ↔ {theirs} {name}".strip()
+                                               for mine, theirs in ports))
+        row.colors.update({k: v for k, v in self.colors.items() if k in row.colors})
+        row.clicked.connect(lambda: self.picked.emit(node_id))
+        rows.addWidget(row)
+        self._rows.append(row)
+        return card
 
     def set_colors(self, colors: dict[str, str]) -> None:
         self.colors = colors

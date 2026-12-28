@@ -2,6 +2,7 @@
 (no display required — PyQt6 can build widgets headlessly for this)."""
 
 import pytest
+from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox, QToolButton
 
 from NetInfoView.fileio.hostfile import parse_host_list
@@ -36,7 +37,7 @@ def window(qapp, tmp_path, monkeypatch):
     # drives several device-info sweeps per test stays fast and deterministic.
     monkeypatch.setattr(
         "NetInfoView.ping.device_info.port_scan.scan_many",
-        lambda ip_by_key, ports=None, udp_ports=None: {key: [] for key in ip_by_key},
+        lambda ip_by_key, ports=None, udp_ports=None, **_: {key: [] for key in ip_by_key},
     )
     # Export offers Downloads: never the real one.
     (tmp_path / "Downloads").mkdir()
@@ -51,8 +52,10 @@ def window(qapp, tmp_path, monkeypatch):
     # And no SNMP walks of the guessed gateways of the test networks.
     monkeypatch.setattr(
         "NetInfoView.ping.device_info.snmp_arp.lookup_many",
-        lambda ips, routers, community: {},
+        lambda ips, routers, community, **_: {},
     )
+    # Nor of a core's ARP table, for the Switch Panel's IP addresses.
+    monkeypatch.setattr("NetInfoView.ping.snmp_arp.table", lambda router, community: {})
     win = MainWindow(Settings())
     yield win
     win._vendor_db.close()
@@ -298,7 +301,7 @@ def test_table_defaults_to_sorted_by_ip_address_ascending(window):
 def test_port_scan_runs_by_default_and_fills_in_the_columns(window, monkeypatch):
     monkeypatch.setattr(
         "NetInfoView.ping.device_info.port_scan.scan_many",
-        lambda ip_by_key, ports=None, udp_ports=None: {key: [22, 80] for key in ip_by_key},
+        lambda ip_by_key, ports=None, udp_ports=None, **_: {key: [22, 80] for key in ip_by_key},
     )
     monkeypatch.setattr(
         "NetInfoView.ping.device_info.port_scan.guess_device_type",
@@ -348,7 +351,7 @@ def test_port_scan_still_runs_for_a_host_with_a_known_vendor(window, monkeypatch
     feature is to report whatever ports a host has open, for any host."""
     monkeypatch.setattr(
         "NetInfoView.ping.device_info.port_scan.scan_many",
-        lambda ip_by_key, ports=None, udp_ports=None: {key: [22] for key in ip_by_key},
+        lambda ip_by_key, ports=None, udp_ports=None, **_: {key: [22] for key in ip_by_key},
     )
     monkeypatch.setattr("NetInfoView.ping.hostname.resolve", lambda ip: "")
     monkeypatch.setattr(
@@ -397,7 +400,7 @@ def test_custom_ports_field_is_actually_used_for_the_scan(window, monkeypatch):
 
     seen_ports = []
 
-    def fake_scan_many(ip_by_key, ports=None, udp_ports=None):
+    def fake_scan_many(ip_by_key, ports=None, udp_ports=None, **_):
         seen_ports.append(set(ports))
         return {key: [] for key in ip_by_key}
     monkeypatch.setattr(
@@ -927,6 +930,29 @@ def test_quick_adding_a_listed_host_in_a_tab_moves_it_there(window, monkeypatch)
     assert window.quick_add_hosts("10.0.0.1") == (0, "")  # already in this tab
 
 
+def test_each_tab_keeps_its_own_status_filter(window):
+    from NetInfoView.settings import DisplayMode
+
+    window.add_host_tab("Lab")
+    window._set_display_mode(DisplayMode.FAILED)
+    window.add_host_tab("Core")
+    assert window._proxy.display_mode is DisplayMode.ALL  # a new tab shows all
+    window._set_display_mode(DisplayMode.SUCCEEDED)
+    window.show_host_tab(None)
+    assert window._proxy.display_mode is DisplayMode.ALL  # All hosts' own
+    window.show_host_tab("Lab")
+    assert window._proxy.display_mode is DisplayMode.FAILED
+    assert window._dashboard.filter_buttons[DisplayMode.FAILED].isChecked()
+    window.rename_host_tab("Lab", "Branch")
+    window.show_host_tab("Core")
+    window.show_host_tab("Branch")
+    assert window._proxy.display_mode is DisplayMode.FAILED  # kept through a rename
+    window.remove_host_tab("Branch")
+    assert "Branch" not in window.settings.tab_display_modes  # gone with its tab
+    window.show_host_tab("Core")
+    assert window._proxy.display_mode is DisplayMode.SUCCEEDED
+
+
 def test_a_loaded_host_list_does_not_join_the_open_tab(window, monkeypatch, tmp_path):
     from NetInfoView.ui import main_window
 
@@ -1086,3 +1112,69 @@ def test_export_button_saves_every_host_whatever_is_shown(window, tmp_path, monk
     assert titles[:2] == ["Hostname", "Status"]
     assert "Open Ports" in titles and "Vendor" not in titles
     assert window._proxy.rowCount() == 1  # what's shown is left alone
+
+
+def test_stop_ends_the_device_info_lookups_until_the_next_start(window, monkeypatch):
+    from NetInfoView.ui import main_window as mw
+
+    started = []
+
+    class Sweep(QObject):
+        TASK = "Device info lookup"
+        results_ready = pyqtSignal(list)
+        finished = pyqtSignal()
+
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+            self.stopped = False
+            started.append(self)
+
+        def start(self):
+            pass
+
+        def stop(self):
+            self.stopped = True
+
+        def isRunning(self):
+            return True
+
+        def wait(self, _ms=0):
+            return True
+
+    class Engine(QObject):
+        results_ready = pyqtSignal(list)
+        finished_pinging = pyqtSignal()
+
+        def __init__(self, *args):
+            super().__init__()
+
+        def start(self):
+            pass
+
+        def stop_pinging(self):
+            self.finished_pinging.emit()
+
+        def wait(self, _ms=0):
+            return True
+
+    monkeypatch.setattr(mw, "DeviceInfoThread", Sweep)
+    monkeypatch.setattr(mw, "EngineThread", Engine)
+    _entries_with_statuses(window, "192.168.1.1")
+    (entry,) = window._model.entries()
+    entry.ip_address = "192.168.1.1"
+    entry.last_status = PingStatus.SUCCEEDED
+    window.start_pinging()
+    window._refresh_device_info()
+    assert len(started) == 1
+    window._device_info_wanted = True  # a host answered meanwhile
+    window.stop_pinging()
+    assert started[0].stopped
+    started[0].finished.emit()
+    window._device_info_soon.stop()
+    window._refresh_device_info()  # as its timers would
+    assert len(started) == 1 and window._device_info_thread is None
+    window.start_pinging()
+    window._refresh_device_info()
+    assert len(started) == 2
+    window._device_info_thread = None
+    window.stop_pinging()

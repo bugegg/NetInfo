@@ -74,6 +74,10 @@ class PingResult:
     #: A TCP port that accepted a connection although the ping failed (the
     #: host is up but filters ping); None if none did or none was tried.
     tcp_port: int | None = None
+    #: Size of the reply as ping counts it: the data and ICMP's 8-byte header.
+    bytes: int | None = None
+    #: Which ping of its host this is, from 0 at each Start.
+    seq: int | None = None
 
     def __post_init__(self) -> None:
         if not self.timestamp:

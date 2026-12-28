@@ -59,6 +59,7 @@ def country_flag(code: str) -> QIcon:
 
 
 class TracepathThread(QThread):
+    TASK = "Trace Path MTU"
     #: Each Hop as soon as it has been probed.
     hop_ready = pyqtSignal(object)
     #: (TTL, name) once a hop's address has been resolved.

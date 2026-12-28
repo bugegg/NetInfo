@@ -3,9 +3,40 @@ macOS tools (ifconfig, dscacheutil, route, ditto) or read /dev/bpf through
 pipes and select(). tests/test_windows_support.py covers what Windows uses
 in their place."""
 
+import itertools
 import sys
+import tempfile
 
 import pytest
+from PyQt6 import QtCore
+
+_REAL_SETTINGS = QtCore.QSettings
+_settings_dir = tempfile.TemporaryDirectory(prefix="netinfoview-tests-")
+_settings_number = itertools.count()
+_settings_file = ""
+
+
+class _TestSettings(_REAL_SETTINGS):
+    """QSettings that keeps the app's store, QSettings(organisation,
+    application), in a file of the tests' own. A main window saves its
+    settings as it closes: the tests' defaults went over the user's."""
+
+    def __init__(self, *args) -> None:
+        if len(args) >= 2 and all(isinstance(arg, str) for arg in args[:2]):
+            args = _settings_file, _REAL_SETTINGS.Format.IniFormat
+        super().__init__(*args)
+
+
+# For good, rather than by a fixture: a window may close after its test.
+QtCore.QSettings = _TestSettings
+
+
+def _new_settings_file() -> None:
+    global _settings_file
+    _settings_file = f"{_settings_dir.name}/{next(_settings_number)}.ini"
+
+
+_new_settings_file()
 
 MACOS_ONLY = (
     "tests/test_network_interfaces.py::",
@@ -32,6 +63,12 @@ def pytest_collection_modifyitems(config, items):
         nodeid = item.nodeid.replace("\\", "/")
         if any(nodeid.startswith(prefix) for prefix in MACOS_ONLY):
             item.add_marker(skip)
+
+
+@pytest.fixture(autouse=True)
+def own_settings():
+    """Each test starts with no settings saved."""
+    _new_settings_file()
 
 
 @pytest.fixture(autouse=True)

@@ -59,3 +59,15 @@ def test_finished_threads_are_forgotten(qapp):
     assert thread.wait(2000)
     QApplication.processEvents()
     assert thread not in threads._running
+
+
+def test_every_worker_thread_says_what_it_does():
+    """Its TASK is what the main window's status bar shows."""
+    import importlib
+    import pkgutil
+
+    from NetInfoView import ui
+    for module in pkgutil.iter_modules(ui.__path__):
+        for value in vars(importlib.import_module(f"NetInfoView.ui.{module.name}")).values():
+            if isinstance(value, type) and issubclass(value, QThread) and value is not QThread:
+                assert getattr(value, "TASK", ""), value.__name__

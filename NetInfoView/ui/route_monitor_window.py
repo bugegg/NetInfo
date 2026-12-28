@@ -270,6 +270,8 @@ class RouteMonitorThread(QThread):
     """Pings every hop of the route to one host each `interval` seconds,
     logs each round, and looks up the names of the hops."""
 
+    TASK = "Route Monitor"
+
     #: The host's IPv4 address, once resolved.
     resolved = pyqtSignal(str)
     #: Each round's RoundResult.

@@ -195,7 +195,7 @@ def test_port_scan_only_runs_for_hosts_that_opted_in(monkeypatch):
     monkeypatch.setattr(
         device_info.port_scan,
         "scan_many",
-        lambda ip_by_key, ports=None, udp_ports=None: scanned_ips.update(ip_by_key) or {k: [] for k in ip_by_key},
+        lambda ip_by_key, ports=None, udp_ports=None, **_: scanned_ips.update(ip_by_key) or {k: [] for k in ip_by_key},
     )
 
     device_info.resolve_batch(
@@ -212,7 +212,7 @@ def test_port_scan_results_populate_open_ports_and_device_type_guess(monkeypatch
     monkeypatch.setattr(device_info.arp, "lookup", lambda ip: "")
     monkeypatch.setattr(device_info.hostname_lookup, "resolve", lambda ip: "")
     monkeypatch.setattr(
-        device_info.port_scan, "scan_many", lambda ip_by_key, ports=None, udp_ports=None: {1: [22, 80]}
+        device_info.port_scan, "scan_many", lambda ip_by_key, ports=None, udp_ports=None, **_: {1: [22, 80]}
     )
     monkeypatch.setattr(
         device_info.port_scan, "guess_device_type", lambda ports: "SSH-enabled thing"
@@ -248,7 +248,7 @@ def test_port_scan_still_runs_when_the_vendor_is_already_known(monkeypatch):
     opted in — a real, OUI-assigned vendor doesn't exempt it."""
     monkeypatch.setattr(device_info.hostname_lookup, "resolve", lambda ip: "")
     monkeypatch.setattr(
-        device_info.port_scan, "scan_many", lambda ip_by_key, ports=None, udp_ports=None: {1: [22, 80]}
+        device_info.port_scan, "scan_many", lambda ip_by_key, ports=None, udp_ports=None, **_: {1: [22, 80]}
     )
 
     db = FakeVendorDB({"E8:13:6E:FB:77:BF": "HUAWEI TECHNOLOGIES CO.,LTD"})
@@ -277,7 +277,7 @@ def test_port_scan_still_runs_for_a_private_administered_mac(monkeypatch):
     exactly the host the port scan exists for, so it must not be skipped."""
     monkeypatch.setattr(device_info.hostname_lookup, "resolve", lambda ip: "")
     monkeypatch.setattr(
-        device_info.port_scan, "scan_many", lambda ip_by_key, ports=None, udp_ports=None: {1: [80]}
+        device_info.port_scan, "scan_many", lambda ip_by_key, ports=None, udp_ports=None, **_: {1: [80]}
     )
 
     results = device_info.resolve_batch(
@@ -302,7 +302,7 @@ def test_port_scan_still_runs_when_the_vendor_is_unresolved(monkeypatch):
     monkeypatch.setattr(
         device_info.port_scan,
         "scan_many",
-        lambda ip_by_key, ports=None, udp_ports=None: scanned_ips.update(ip_by_key)
+        lambda ip_by_key, ports=None, udp_ports=None, **_: scanned_ips.update(ip_by_key)
         or {k: [] for k in ip_by_key},
     )
 
@@ -501,3 +501,45 @@ def test_arp_scan_supplies_macs_before_netbios_is_asked(monkeypatch):
     by_key = {result.key: result for result in results}
     assert by_key[1].mac == "B2:90:FA:72:23:93"
     assert asked == ["192.168.1.2"]  # only the host the scan didn't find
+
+
+def test_a_sweep_called_off_asks_nothing_more_and_keeps_what_it_found(monkeypatch):
+    """What it left out isn't marked as looked up, so the next one asks."""
+    stopped = [False]
+    asked = []
+
+    def serial(ip, communities):
+        asked.append((ip, *communities))
+        stopped[0] = True  # Stop is pressed while the first host is asked
+        return None
+
+    def fail(*args, **kwargs):
+        raise AssertionError("asked after the sweep was called off")
+    monkeypatch.setattr(device_info, "MAX_HOSTNAME_WORKERS", 1)
+    monkeypatch.setattr(device_info.snmp, "communities", lambda: [b"one", b"two"])
+    monkeypatch.setattr(device_info, "lookup_serial", serial)
+    monkeypatch.setattr(device_info.port_scan, "scan_many", fail)
+    monkeypatch.setattr(device_info, "resolve_all_ips", fail)
+    results = device_info.resolve_batch(
+        [DeviceInfoJob(key=n, ip=f"10.0.0.{n}", host=f"h{n}", known_mac="00:11:22:33:44:55",
+                       needs_serial=True, needs_ports=True, needs_all_ips=True) for n in (1, 2)],
+        FakeVendorDB({"00:11:22:33:44:55": "Acme"}), cancelled=lambda: stopped[0])
+    assert asked == [("10.0.0.1", "one")]
+    assert [(r.vendor, r.serial_looked_up, r.ports_scanned, r.all_ips_looked_up) for r in results] == [
+        ("Acme", False, False, False)] * 2
+
+
+def test_a_port_scan_called_off_halfway_isnt_taken_for_a_whole_one(monkeypatch):
+    stopped = [False]
+    tried = []
+
+    def probe(ip, port):
+        tried.append(port)
+        stopped[0] = True
+        return True
+    monkeypatch.setattr(device_info.port_scan, "_check_tcp_port", probe)
+    monkeypatch.setattr(device_info.port_scan, "MAX_WORKERS", 1)
+    (result,) = device_info.resolve_batch(
+        [DeviceInfoJob(key=1, ip="10.0.0.1", known_mac="00:11:22:33:44:55", needs_ports=True)],
+        FakeVendorDB(), cancelled=lambda: stopped[0])
+    assert len(tried) == 1 and not result.ports_scanned and result.open_ports == []

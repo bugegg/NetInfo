@@ -31,13 +31,11 @@ from ..model.columns import COLUMNS, typed_name
 from ..model.samples import nice_ceiling
 from ..ping.port_scan import STATIC_PORTS, STATIC_UDP_PORTS
 from ..settings import DisplayMode
-from . import fonts, glyphs, threads
+from . import fonts, glyphs
 
 BLUE = "#087dff"
 GREEN = "#16a34a"
-#: The status dot while nothing is running.
-IDLE_DOT = "#c9ccd1"
-#: How often the status dot blinks while a task runs.
+#: How often the online hosts' dots blink while they're pinged.
 BLINK_MS = 1000
 RED = "#e5383b"
 
@@ -74,7 +72,7 @@ RENAMED_COLUMNS = {"succeed_count": "Succeed", "failed_count": "Failed"}
 #: Hostname never gets narrower than this when it fills the spare width.
 STRETCH_MIN_WIDTH = 180
 #: History view columns: time, host, IP, status, latency, TTL.
-HISTORY_TITLES = {0: "Time", 1: "Host", 2: "IP address", 3: "Status", 4: "Latency", 5: "TTL"}
+HISTORY_TITLES = {0: "Time", 1: "Host", 2: "IP address", 3: "Status", 7: "Latency"}
 
 
 def column_index(key: str) -> int:
@@ -148,7 +146,9 @@ def status_badge(entry) -> tuple[str, str, str]:
     return "Offline", "#fde2e2", "#c62828"
 
 
-def draw_badge(painter: QPainter, rect: QRectF, text: str, bg: str, fg: str) -> None:
+def draw_badge(painter: QPainter, rect: QRectF, text: str, bg: str, fg: str,
+               dot_on: bool = True) -> None:
+    """A status pill; its dot is faint while `dot_on` is False (a blink)."""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     font = QFont(painter.font())
@@ -159,7 +159,9 @@ def draw_badge(painter: QPainter, rect: QRectF, text: str, bg: str, fg: str) -> 
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(QColor(bg))
     painter.drawRoundedRect(pill, 9, 9)
-    painter.setBrush(QColor(fg))
+    dot = QColor(fg)
+    dot.setAlphaF(1.0 if dot_on else 0.2)
+    painter.setBrush(dot)
     painter.drawEllipse(QPointF(pill.left() + 10, pill.center().y()), 3, 3)
     painter.setPen(QColor(fg))
     painter.drawText(pill.adjusted(18, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter, text)
@@ -171,6 +173,9 @@ def computer_name() -> str:
     "office-pc.corp.example" or "MacBook-Pro.local"."""
     return QSysInfo.machineHostName().split(".")[0]
 
+
+#: The grid header's Columns button, at its right end.
+COLUMNS_BUTTON_WIDTH = 28
 
 class ElidedLabel(QLabel):
     """A one-line label that ends in "…" when it doesn't fit, with the
@@ -191,7 +196,10 @@ class ElidedLabel(QLabel):
 
 class StatusDelegate(QStyledItemDelegate):
     """Online/Offline pills in the grid; the model keeps the exact status
-    text (Timeout, Host unreachable, ...) for sorting, export and tooltips."""
+    text (Timeout, Host unreachable, ...) for sorting, export and tooltips.
+    An online host's dot blinks while it's being pinged (see Dashboard._blink)."""
+
+    dot_on = True
 
     def paint(self, painter, option, index):
         opt = QStyleOptionViewItem(option)
@@ -201,7 +209,9 @@ class StatusDelegate(QStyledItemDelegate):
         proxy = index.model()
         entry = proxy.sourceModel().entry_at(proxy.mapToSource(index).row())
         if entry is not None:
-            draw_badge(painter, QRectF(option.rect).adjusted(12, 0, 0, 0), *status_badge(entry))
+            draw_badge(painter, QRectF(option.rect).adjusted(12, 0, 0, 0), *status_badge(entry),
+                       dot_on=self.dot_on or not entry.enabled or not entry.last_status
+                       or not entry.last_status.succeeded)
 
 
 class HistoryStatusDelegate(QStyledItemDelegate):
@@ -212,8 +222,11 @@ class HistoryStatusDelegate(QStyledItemDelegate):
         opt.text = ""
         opt.widget.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
         ok = text == "Succeeded"
+        painter.save()
+        painter.setClipRect(option.rect)  # "Destination Host Unreachable" is wider
         draw_badge(painter, QRectF(option.rect).adjusted(12, 0, 0, 0), text,
                    "#dcf6e4" if ok else "#fde2e2", "#15803d" if ok else "#c62828")
+        painter.restore()
 
 
 class TextDelegate(QStyledItemDelegate):
@@ -999,8 +1012,7 @@ class Dashboard(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(1000)
-        #: Blinks the status dot while pinging or any other task runs.
-        self._blink_on = True
+        #: Blinks the dots of the grid's online hosts while pinging.
         self.blink_timer = QTimer(self)
         self.blink_timer.setInterval(BLINK_MS)
         self.blink_timer.timeout.connect(self._blink)
@@ -1344,7 +1356,19 @@ class Dashboard(QWidget):
             seg.addWidget(button)
         filters.addWidget(segment)
 
-        columns = self._menu_button("Columns", "columns", (), "large")
+        # A small button at the right end of the grid's header, over it; a
+        # right-click on the header gives the same menu.
+        header = w._table.horizontalHeader()
+        columns = self.columns_button = QToolButton(header)
+        columns.setText("Columns")
+        columns.setObjectName("columnsButton")
+        columns.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        columns.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        columns.setCursor(Qt.CursorShape.PointingHandCursor)
+        columns.setToolTip("Choose the grid's columns")
+        columns.setMenu(QMenu(columns))
+        self._icon(columns, "columns")
+        header.installEventFilter(self)
         menu = columns.menu()
         for index, column in enumerate(COLUMNS):
             if column.key in EXCLUDED_COLUMNS:
@@ -1353,7 +1377,9 @@ class Dashboard(QWidget):
             action.setChecked(column.key in GRID_COLUMNS)
             action.toggled.connect(lambda checked, i=index: self.set_column_visible(i, checked))
             menu.addAction(action)
-        filters.addWidget(columns)
+        header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        header.customContextMenuRequested.connect(
+            lambda at: menu.popup(header.mapToGlobal(at)))
         return filters
 
     # -- host tabs -----------------------------------------------------------
@@ -1497,7 +1523,8 @@ class Dashboard(QWidget):
         table.viewport().installEventFilter(self)
         self.fit_stretch_column()
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        table.setItemDelegateForColumn(column_index("last_status"), StatusDelegate(table))
+        self.status_delegate = StatusDelegate(table)
+        table.setItemDelegateForColumn(column_index("last_status"), self.status_delegate)
         table.setItemDelegateForColumn(column_index("last_rtt"), TextDelegate(table, " ms"))
         for key in ("uptime", "cpu_usage", "memory_usage", "disk_usage"):
             table.setItemDelegateForColumn(column_index(key), TextDelegate(table))
@@ -1547,7 +1574,8 @@ class Dashboard(QWidget):
         stretch = column_index(STRETCH_COLUMN)
         others = sum(header.sectionSize(i) for i in range(header.count())
                      if i != stretch and not header.isSectionHidden(i))
-        width = max(STRETCH_MIN_WIDTH, table.viewport().width() - others)
+        # Clear of the Columns button at the header's end.
+        width = max(STRETCH_MIN_WIDTH, table.viewport().width() - COLUMNS_BUTTON_WIDTH - others)
         self._fitting = True
         try:
             header.resizeSection(stretch, width)
@@ -1565,6 +1593,9 @@ class Dashboard(QWidget):
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Type.Resize and obj is self.window._table.viewport():
             self.fit_stretch_column()
+        if event.type() == QEvent.Type.Resize and obj is self.window._table.horizontalHeader():
+            self.columns_button.setGeometry(obj.width() - COLUMNS_BUTTON_WIDTH, 0,
+                                            COLUMNS_BUTTON_WIDTH, obj.height() - 1)
         return super().eventFilter(obj, event)
 
     def _build_inspector(self) -> None:
@@ -1665,9 +1696,10 @@ class Dashboard(QWidget):
         hv.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         hv.setItemDelegateForColumn(0, TimeDelegate(hv))
         hv.setItemDelegateForColumn(3, HistoryStatusDelegate(hv))
-        hv.setItemDelegateForColumn(4, TextDelegate(hv, " ms"))
-        hv.setItemDelegateForColumn(5, TextDelegate(hv))
-        for index, width in ((0, 76), (1, 120), (2, 104), (3, 104), (4, 70), (5, 40)):
+        for column in (4, 5, 6):  # bytes, sequence number, TTL
+            hv.setItemDelegateForColumn(column, TextDelegate(hv))
+        hv.setItemDelegateForColumn(7, TextDelegate(hv, " ms"))
+        for index, width in enumerate((76, 120, 104, 144, 56, 52, 46, 90)):
             hv.setColumnWidth(index, width)
         table_card = QFrame()
         table_card.setObjectName("card")
@@ -1792,12 +1824,7 @@ class Dashboard(QWidget):
 
     def busy(self) -> bool:
         """Pinging, or some other task (a scan, a test, an update) running."""
-        w = self.window
-        if w._engine is not None or threads.any_running():
-            return True
-        return any(t is not None and t.isRunning() for t in (
-            w._mtu_thread, w._vendor_update_thread, w._update_check_thread,
-            w._update_download_thread, w._device_info_thread))
+        return self.window._engine is not None or bool(self.window.running_tasks())
 
     def _set_dot(self, name: str) -> None:
         if self.connection_dot.objectName() != name:
@@ -1805,13 +1832,21 @@ class Dashboard(QWidget):
             self.connection_dot.style().polish(self.connection_dot)
 
     def _blink(self) -> None:
-        if not self.busy():
-            # The task ended between refreshes: settle on idle now.
+        if self.window._engine is None:  # stopped between refreshes
             self.blink_timer.stop()
-            self._set_dot("dotIdle")
+            self._blink_grid(True)
             return
-        self._blink_on = not self._blink_on
-        self._set_dot("dotOnline" if self._blink_on else "dotBlinkOff")
+        self._blink_grid(not self.status_delegate.dot_on)
+
+    def _blink_grid(self, on: bool) -> None:
+        """The dots of the grid's online hosts, on or faint: only their
+        column is drawn again."""
+        if self.status_delegate.dot_on == on:
+            return
+        self.status_delegate.dot_on = on
+        table, column = self.window._table, column_index("last_status")
+        table.viewport().update(table.columnViewportPosition(column), 0,
+                                table.columnWidth(column), table.viewport().height())
 
     def _tick(self) -> None:
         """The once-a-second refresh, skipped while nobody can see it (the
@@ -1819,6 +1854,7 @@ class Dashboard(QWidget):
         catches up."""
         if self.isVisible() and not self.window.isMinimized():
             self.refresh()
+            self.window.refresh_tasks()
 
     def refresh(self, *_):
         w = self.window
@@ -1840,16 +1876,15 @@ class Dashboard(QWidget):
         self.subtitle.setText(subtitle)
         self.connection_state.setText("Go Live!" if ip else "Not connected")
         self.connection_ip.setText(ip)
-        busy = bool(ip) and self.busy()
-        if busy and not self.blink_timer.isActive():
-            self._blink_on = True
-            self.blink_timer.start()
-        elif not busy:
-            self.blink_timer.stop()
-        self._set_dot("dotOffline" if not ip else
-                      ("dotOnline" if self._blink_on else "dotBlinkOff") if busy else "dotIdle")
+        # Green while something runs, else red.
+        self._set_dot("dotOnline" if ip and self.busy() else "dotOffline")
 
         running = w._engine is not None
+        if not running or not ip:
+            self.blink_timer.stop()
+            self._blink_grid(True)
+        elif not self.blink_timer.isActive():
+            self.blink_timer.start()
         self.start_button.setVisible(not running)
         self.stop_button.setVisible(running)
         for buttons in (self.filter_buttons, self.stat_buttons):
@@ -2090,8 +2125,6 @@ def apply_theme(window) -> None:
         QLabel#fieldValue {{ font-size: 12px; }}
         QLabel#dotOnline {{ color: {GREEN}; font-size: 11px; }}
         QLabel#dotOffline {{ color: {RED}; font-size: 11px; }}
-        QLabel#dotIdle {{ color: {IDLE_DOT}; font-size: 11px; }}
-        QLabel#dotBlinkOff {{ color: transparent; font-size: 11px; }}
         QPushButton#statTile {{ border: none; background: transparent; border-radius: 6px;
             margin: 0 4px; }}
         QPushButton#statTile:hover {{ background: {c['hover']}; }}
@@ -2144,6 +2177,10 @@ def apply_theme(window) -> None:
         QHeaderView::section {{ background: {c['surface']}; color: {c['ink']}; border: none;
             border-bottom: 1px solid {c['border']}; border-right: 1px solid {c['border']};
             padding: 4px 8px; }}
+        QToolButton#columnsButton {{ background: {c['surface']}; border: none;
+            border-left: 1px solid {c['border']}; padding: 0; }}
+        QToolButton#columnsButton:hover {{ background: {c['bg']}; }}
+        QToolButton#columnsButton::menu-indicator {{ image: none; width: 0; }}
         QTableCornerButton::section {{ background: {c['surface']}; border: none; }}
         QTabWidget::pane {{ border: none; background: {c['bg']}; padding-top: 6px; }}
         QTabWidget::tab-bar {{ left: 0; }}

@@ -19,6 +19,7 @@ import random
 import re
 import socket
 import time
+from collections.abc import Callable
 
 from . import ber, snmp
 
@@ -186,12 +187,14 @@ def table(router: str, community: str) -> dict[str, str]:
     return cached
 
 
-def lookup_many(ips: list[str], routers: list[str], community: str) -> dict[str, str]:
+def lookup_many(ips: list[str], routers: list[str], community: str,
+                cancelled: Callable[[], bool] = lambda: False) -> dict[str, str]:
     """{IP: MAC} for each of `ips` that any of `routers` has an entry for;
     the first router listed wins. A router is only walked if some IP is
     still missing by the time it's reached. `community` may list several
     separated by commas: each router is asked with them in turn until one
-    hands its table over."""
+    hands its table over. Once `cancelled()` no more are asked: each that
+    doesn't answer takes seconds."""
     names = snmp.parse_communities(community) or ["public"]
     found: dict[str, str] = {}
     for router in routers:
@@ -200,6 +203,8 @@ def lookup_many(ips: list[str], routers: list[str], community: str) -> dict[str,
             break
         entries: dict[str, str] = {}
         for name in names:
+            if cancelled():
+                return found
             entries = table(router, name)
             if entries:
                 break

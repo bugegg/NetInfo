@@ -54,6 +54,7 @@ ATTENTION = (dns_check.NOTICE, dns_check.FAIL, dns_check.ERROR, dns_check.INPUT)
 
 
 class DnsCheckThread(QThread):
+    TASK = "DNS Check"
     result = pyqtSignal(object)  # dns_check.CheckResult, each as it's ready
     done = pyqtSignal(object)  # dns_check.Report
 
@@ -79,6 +80,8 @@ class IpCheckThread(DnsCheckThread):
 
 class SingleCheckThread(QThread):
     """Re-runs one check (DKIM with a selector, PTR with an IP)."""
+
+    TASK = "DNS Check"
     done = pyqtSignal(object)  # dns_check.CheckResult
 
     def __init__(self, key: str, domain: str, server: str, selectors: list[str], ip: str,

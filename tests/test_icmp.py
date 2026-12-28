@@ -47,3 +47,24 @@ def test_replies_to_another_pinger_are_not_taken_for_ours():
         pinger._socket = None
 
     asyncio.run(run())
+
+
+def test_a_reply_says_its_size_without_the_ip_header():
+    class Echo(FakeSocket):
+        def __init__(self):
+            super().__init__([])
+
+        def sendto(self, packet, address):
+            self.packets.append(_ip(b"\0" + packet[1:]))  # type 0: the reply
+            asyncio.get_running_loop().call_soon(pinger._on_readable)
+
+    pinger = icmp.IcmpPinger()
+
+    async def run():
+        pinger._loop = asyncio.get_running_loop()
+        pinger._socket = Echo()
+        results = [await pinger.ping("8.8.8.8", 1000, size) for size in (56, 4000)]
+        pinger._socket = None
+        return results
+
+    assert [(r.succeeded, r.bytes) for r in asyncio.run(run())] == [(True, 64), (True, 4008)]

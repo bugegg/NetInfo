@@ -27,6 +27,7 @@ from .threads import retire, track
 
 
 class HopDetailsThread(QThread):
+    TASK = "Hop details"
     #: (reverse-DNS name, [(label, value)], raw whois output)
     details_ready = pyqtSignal(str, list, str)
 

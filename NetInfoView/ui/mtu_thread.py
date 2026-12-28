@@ -9,6 +9,7 @@ from ..ping.mtu import MAX_WORKERS, find_many
 
 
 class MtuThread(QThread):
+    TASK = "MTU check"
     #: (host key, MTU in bytes or None when the host didn't answer), per host
     #: as soon as it's known.
     result_ready = pyqtSignal(int, object)

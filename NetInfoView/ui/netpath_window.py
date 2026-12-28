@@ -55,6 +55,8 @@ class NetPathThread(QThread):
     """Traces the path to one host, again every LIVE_INTERVAL seconds while
     `live` is set, and looks up each new hop's name and country."""
 
+    TASK = "Net Path"
+
     sweep_ready = pyqtSignal(object)
     #: Sweep: the trace so far, after each hop that answered.
     partial_ready = pyqtSignal(object)
