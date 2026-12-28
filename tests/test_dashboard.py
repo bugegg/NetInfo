@@ -511,3 +511,38 @@ def test_native_widgets_follow_app_theme_not_system(window):
         if hints.colorScheme() == Qt.ColorScheme.Unknown:
             pytest.skip("this Qt platform (offscreen in CI) has no color scheme")
         assert hints.colorScheme() == scheme
+
+
+def test_online_hosts_dots_blink_while_pinging(window, monkeypatch):
+    from PyQt6.QtCore import QRectF
+    from PyQt6.QtGui import QColor, QImage, QPainter
+
+    from NetInfoView.ui.dashboard import draw_badge
+    d = window._dashboard
+    monkeypatch.setattr(d, "_network_text", lambda: ("Local network", "10.0.0.5"))
+    busy = [True]
+    monkeypatch.setattr(d, "busy", lambda: busy[0])
+    monkeypatch.setattr(window, "_engine", None)
+    d.refresh()
+    d._blink()
+    assert d.status_delegate.dot_on  # another task runs, not pinging
+    d._blink()
+    with monkeypatch.context() as m:
+        m.setattr(window, "_engine", object())
+        d._blink()
+        assert not d.status_delegate.dot_on
+        d._blink()
+        assert d.status_delegate.dot_on
+        d._blink()
+    busy[0] = False
+    d.refresh()  # stopped at a faint moment: back on
+    assert d.status_delegate.dot_on and not d.blink_timer.isActive()
+
+    def dot(on):
+        image = QImage(100, 30, QImage.Format.Format_RGB32)
+        image.fill(QColor("white"))
+        painter = QPainter(image)
+        draw_badge(painter, QRectF(0, 0, 100, 30), "Online", "#dcf6e4", "#15803d", dot_on=on)
+        painter.end()
+        return image.pixelColor(10, 15)
+    assert dot(True).name() == "#15803d" and dot(False).lightness() > dot(True).lightness() + 80

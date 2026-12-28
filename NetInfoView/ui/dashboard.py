@@ -148,7 +148,9 @@ def status_badge(entry) -> tuple[str, str, str]:
     return "Offline", "#fde2e2", "#c62828"
 
 
-def draw_badge(painter: QPainter, rect: QRectF, text: str, bg: str, fg: str) -> None:
+def draw_badge(painter: QPainter, rect: QRectF, text: str, bg: str, fg: str,
+               dot_on: bool = True) -> None:
+    """A status pill; its dot is faint while `dot_on` is False (a blink)."""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     font = QFont(painter.font())
@@ -159,7 +161,9 @@ def draw_badge(painter: QPainter, rect: QRectF, text: str, bg: str, fg: str) -> 
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(QColor(bg))
     painter.drawRoundedRect(pill, 9, 9)
-    painter.setBrush(QColor(fg))
+    dot = QColor(fg)
+    dot.setAlphaF(1.0 if dot_on else 0.2)
+    painter.setBrush(dot)
     painter.drawEllipse(QPointF(pill.left() + 10, pill.center().y()), 3, 3)
     painter.setPen(QColor(fg))
     painter.drawText(pill.adjusted(18, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter, text)
@@ -194,7 +198,10 @@ class ElidedLabel(QLabel):
 
 class StatusDelegate(QStyledItemDelegate):
     """Online/Offline pills in the grid; the model keeps the exact status
-    text (Timeout, Host unreachable, ...) for sorting, export and tooltips."""
+    text (Timeout, Host unreachable, ...) for sorting, export and tooltips.
+    An online host's dot blinks while it's being pinged (see Dashboard._blink)."""
+
+    dot_on = True
 
     def paint(self, painter, option, index):
         opt = QStyleOptionViewItem(option)
@@ -204,7 +211,9 @@ class StatusDelegate(QStyledItemDelegate):
         proxy = index.model()
         entry = proxy.sourceModel().entry_at(proxy.mapToSource(index).row())
         if entry is not None:
-            draw_badge(painter, QRectF(option.rect).adjusted(12, 0, 0, 0), *status_badge(entry))
+            draw_badge(painter, QRectF(option.rect).adjusted(12, 0, 0, 0), *status_badge(entry),
+                       dot_on=self.dot_on or not entry.enabled or not entry.last_status
+                       or not entry.last_status.succeeded)
 
 
 class HistoryStatusDelegate(QStyledItemDelegate):
@@ -1514,7 +1523,8 @@ class Dashboard(QWidget):
         table.viewport().installEventFilter(self)
         self.fit_stretch_column()
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        table.setItemDelegateForColumn(column_index("last_status"), StatusDelegate(table))
+        self.status_delegate = StatusDelegate(table)
+        table.setItemDelegateForColumn(column_index("last_status"), self.status_delegate)
         table.setItemDelegateForColumn(column_index("last_rtt"), TextDelegate(table, " ms"))
         for key in ("uptime", "cpu_usage", "memory_usage", "disk_usage"):
             table.setItemDelegateForColumn(column_index(key), TextDelegate(table))
@@ -1830,9 +1840,22 @@ class Dashboard(QWidget):
             # The task ended between refreshes: settle on idle now.
             self.blink_timer.stop()
             self._set_dot("dotIdle")
+            self._blink_grid(True)
             return
         self._blink_on = not self._blink_on
         self._set_dot("dotOnline" if self._blink_on else "dotBlinkOff")
+        # Other tasks than pinging keep the sidebar's dot blinking, not these.
+        self._blink_grid(self._blink_on or self.window._engine is None)
+
+    def _blink_grid(self, on: bool) -> None:
+        """The dots of the grid's online hosts, on or faint: only their
+        column is drawn again."""
+        if self.status_delegate.dot_on == on:
+            return
+        self.status_delegate.dot_on = on
+        table, column = self.window._table, column_index("last_status")
+        table.viewport().update(table.columnViewportPosition(column), 0,
+                                table.columnWidth(column), table.viewport().height())
 
     def _tick(self) -> None:
         """The once-a-second refresh, skipped while nobody can see it (the
@@ -1867,6 +1890,7 @@ class Dashboard(QWidget):
             self.blink_timer.start()
         elif not busy:
             self.blink_timer.stop()
+            self._blink_grid(True)
         self._set_dot("dotOffline" if not ip else
                       ("dotOnline" if self._blink_on else "dotBlinkOff") if busy else "dotIdle")
 

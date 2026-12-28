@@ -71,6 +71,7 @@ def switch_mib(cisco: bool = False) -> dict:
         mib[sp.LLDP_LOC_PORT_DESC + (49,)] = _s("Te1/1/1")
         mib[sp.LLDP_REM_SYS_NAME + (0, 49, 1)] = _s("core-sw1")
         mib[sp.LLDP_REM_PORT_DESC + (0, 49, 1)] = _s("Te1/0/48")
+        mib[sp.LLDP_REM_CHASSIS_ID + (0, 49, 1)] = (ber.OCTET_STRING, bytes.fromhex("00aabbccdd01"))
         mib[sp.LLDP_REM_MAN_ADDR + (0, 49, 1, 1, 4, 10, 0, 0, 1)] = _i(2)
         mib[sp.LLDP_REM_MAN_ADDR + (0, 49, 1, 2, 16) + (0,) * 16] = _i(2)  # IPv6: skipped
     return mib
@@ -2143,3 +2144,48 @@ def test_a_port_gone_takes_its_mac_filter_and_graph_along(shown):
     assert w.mac_proxy.port is not None and w._graph_port is not None
     w.show_info(_switch(FORTY_EIGHT[:20]))
     assert w.mac_proxy.port is None and w.port_chip.isHidden() and w._graph_port is None
+
+
+def test_mac_table_shows_the_cores_ip_addresses(qapp, agent, monkeypatch):
+    from NetInfoView.ui import switch_panel_window as spw
+    asked = []
+
+    def table(router, community):
+        asked.append((router, community))
+        return {} if community != "s3cret" else {
+            "10.0.1.40": "3C:52:82:0A:10:2B", "10.0.1.9": "3C:52:82:0A:10:2B",
+            "10.0.1.100": "3C:52:82:0A:10:2B"}
+    monkeypatch.setattr(spw.snmp_arp, "table", table)
+    w = spw.SwitchPanelWindow("127.0.0.1", ["public", "s3cret"], arp_sources=lambda switches: ["10.0.0.1"])
+    w.show_info(_fetch(agent))
+    assert w._arp_thread.wait(5000)
+    qapp.processEvents()
+    assert asked == [("10.0.0.1", "public"), ("10.0.0.1", "s3cret")] and w._arp_thread is None
+
+    def ip_of(row):
+        return w.mac_proxy.index(row, spw.IP_COLUMN).data()
+    rows = {w.mac_proxy.index(r, spw.MAC_COLUMN).data(): ip_of(r) for r in range(w.mac_proxy.rowCount())}
+    assert rows.pop("3C:52:82:0A:10:2B") == "10.0.1.9, 10.0.1.40 +1" and set(rows.values()) == {"—"}
+    w.mac_search.setText("10.0.1.100")  # the one there's no room for
+    assert w.mac_proxy.rowCount() == 1
+    w.mac_search.setText("")
+    w.mac_view.sortByColumn(spw.IP_COLUMN, spw.Qt.SortOrder.AscendingOrder)
+    assert ip_of(0).startswith("10.0.1.9")
+    w.show_info(_fetch(agent))  # not read again so soon, but still shown
+    assert w._arp_thread is None and ip_of(0).startswith("10.0.1.9")
+    w.close()
+
+
+def test_arp_thread_stops_between_routers(qapp, monkeypatch):
+    from NetInfoView.ui import switch_panel_window as spw
+    asked, done = [], []
+    thread = spw.ArpThread([("10.0.0.1", ["a", "b"]), ("10.0.0.2", ["a"])])
+    monkeypatch.setattr(spw.snmp_arp, "table",
+                        lambda router, community: asked.append((router, community)) or thread.stop() or {})
+    thread.done.connect(done.append)
+    thread.run()
+    assert asked == [("10.0.0.1", "a")] and not done
+
+
+def test_neighbours_lldp_id(agent):
+    assert next(n for n in _fetch(agent).neighbors if n.name == "core-sw1").chassis == "00:AA:BB:CC:DD:01"

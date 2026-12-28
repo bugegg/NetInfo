@@ -1203,7 +1203,7 @@ class MainWindow(QMainWindow):
             [c.decode() for c in snmp.communities()], self,
             device_lookup=self._device_for_mac,
             vendor_lookup=lambda mac: self._vendor_db.lookup(mac) or "",
-            settings=self.settings,
+            settings=self.settings, arp_sources=self._arp_sources,
         )
         window.community_typed.connect(self._use_snmp_community)
         window.show()
@@ -1224,6 +1224,7 @@ class MainWindow(QMainWindow):
             window = TopologyWindow(
                 ", ".join(hosts), [c.decode() for c in snmp.communities()], self,
                 settings=self.settings, open_switch_panel=self._switch_panel_for,
+                vendor_lookup=lambda mac: self._vendor_db.lookup(mac) or "",
             )
             window.community_typed.connect(self._use_snmp_community)
         elif hosts:
@@ -1235,14 +1236,26 @@ class MainWindow(QMainWindow):
             window.start()
         return window
 
-    def _switch_panel_for(self, ip: str) -> SwitchPanelWindow:
-        """The Switch Panel of one switch (a node of the Topology)."""
+    def _arp_sources(self, switches: list[str]) -> list[str]:
+        """Whose ARP tables have the IPs of what's on `switches`: the core
+        the Topology found last, the routers in Settings, and, as those may
+        be of another network, the usual gateways and the switches' own."""
+        known = snmp_arp.parse_routers(f"{self.settings.topology_core} {self.settings.snmp_arp_routers}")
+        guessed = snmp_arp.guess_gateways(switches) if self.settings.snmp_arp_auto else []
+        return list(dict.fromkeys(known + guessed + switches))
+
+    def _switch_panel_for(self, ip: str, communities: list[str],
+                          core: list[str]) -> SwitchPanelWindow:
+        """The Switch Panel of one switch (a node of the Topology), read with
+        the `communities` used there: they may not be those in Settings.
+        The IP addresses are from the ARP table of its `core`."""
         from ..ping import snmp
         window = SwitchPanelWindow(
-            ip, [c.decode() for c in snmp.communities()], self,
+            ip, communities or [c.decode() for c in snmp.communities()], self,
             device_lookup=self._device_for_mac,
             vendor_lookup=lambda mac: self._vendor_db.lookup(mac) or "",
             settings=self.settings,
+            arp_sources=lambda switches: core or self._arp_sources(switches),
         )
         window.community_typed.connect(self._use_snmp_community)
         window.show()

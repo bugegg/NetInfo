@@ -20,7 +20,7 @@ from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QP
 from PyQt6.QtWidgets import QSizePolicy, QToolTip, QWidget
 
 from . import fonts, glyphs
-from ..ping.switch_ports import DISABLED, ERROR, NOT_CONNECTED, STORM, SwitchInfo
+from ..ping.switch_ports import DISABLED, ERROR, NOT_CONNECTED, NO_NAME, STORM, Neighbor, SwitchInfo
 
 #: Where a kind of device goes: above the switches (the way out), among
 #: them, or under them.
@@ -58,8 +58,9 @@ _ABBREVIATIONS = (
 def short_port(name: str) -> str:
     """ "GigabitEthernet1/0/48" -> "Gi1/0/48", "FastEthernet 0/1" -> "Fa0/1";
     another long name before a number to its first two letters
-    ("FooEthernet 0/1" -> "Fo0/1"); anything else as it is."""
-    text = name.strip()
+    ("FooEthernet 0/1" -> "Fo0/1"); anything else as it is. Comware's own
+    description, "GigabitEthernet1/1/5 Interface", is the port's name."""
+    text = re.sub(r"(?<=\d) Interface$", "", name.strip())
     lower = text.lower()
     for long, short in _ABBREVIATIONS:
         if lower.startswith(long):
@@ -97,6 +98,11 @@ class Link:
     #: Each end's ifIndex on its switch, when that switch was read (else 0).
     a_if: int = 0
     b_if: int = 0
+    #: Only known from a MAC address table, not heard over LLDP / CDP.
+    by_mac: bool = False
+
+
+MAC_TABLE = "MAC address table"
 
 
 @dataclass
@@ -113,8 +119,11 @@ class Node:
     #: entry naming it: a click selects that port.
     via_ip: str = ""
     via_if_index: int = 0
-    #: What it was heard over: "LLDP", "CDP", "LLDP, CDP", "" if not heard.
+    #: What it was heard over: "LLDP", "CDP", "LLDP, CDP", "" if not heard;
+    #: MAC_TABLE when its port is only known from that.
     protocol: str = ""
+    #: Its LLDP ID, when others have the same name ("" else).
+    chassis: str = ""
 
 
 @dataclass
@@ -127,6 +136,11 @@ class Edge:
     def state(self) -> str:
         return max((link.state for link in self.links),
                    key=lambda s: _STATE_RANK.get(s, 0), default="")
+
+    @property
+    def by_mac(self) -> bool:
+        """Only known from a MAC address table: drawn dashed."""
+        return bool(self.links) and all(link.by_mac for link in self.links)
 
     def label(self, first: str = "") -> str:
         """What's written on the line: the two ports, `first`'s end first
@@ -190,21 +204,72 @@ class Group:
         return len(self.items) + sum(bool(g.head) + g.count() for g in self.inside)
 
 
-def build_topology(infos: list[SwitchInfo],
-                   classify: Callable[[str, str], str]) -> Topology:
+@dataclass
+class Placed:
+    """The port a device nobody hears is on, by the switch's MAC table."""
+    switch: str
+    if_index: int
+    #: The name of the neighbour heard on that port when it's this very
+    #: device (one that sends a made-up address over LLDP); else "".
+    heard_as: str = ""
+    #: A switch's own port towards that one; 0 when it isn't known.
+    uplink: int = 0
+
+
+def _shared_names(infos: list[SwitchInfo]) -> set[str]:
+    """The (short) names several devices have, like blade switches left with
+    their model's: those with more than one LLDP ID that are heard sending
+    from one port on two links. An ID alone doesn't tell: a server may send
+    another from each of its network cards."""
+    ids: dict[str, set[str]] = {}
+    heard: dict[tuple[str, str], set[tuple[str, int]]] = {}
+    for info in infos:
+        for n in info.neighbors:
+            name = short_name(n.name)
+            if n.chassis:
+                ids.setdefault(name, set()).add(n.chassis)
+                if n.remote_port:
+                    heard.setdefault((name, n.remote_port), set()).add((info.ip, n.if_index))
+    return {name for (name, _), at in heard.items() if len(at) > 1 and len(ids[name]) > 1}
+
+
+def build_topology(infos: list[SwitchInfo], classify: Callable[[str, str], str],
+                   placed: dict[str, Placed] | None = None) -> Topology:
     """Nodes for the switches in `infos` and every neighbour they hear, one
     per device (a device two switches hear is one node; a switch heard by
     another one read is that one), and an edge per pair that's linked.
-    `classify(name, platform)` tells a device's kind."""
+    `classify(name, platform)` tells a device's kind. `placed` gives the
+    port of those of `infos` (by address) that LLDP / CDP doesn't link.
+    A neighbour that gives no name, address or description (a PC's network
+    card, only a MAC) is left out: the Switch Panel lists those."""
     topo = Topology()
     scanned: dict[str, str] = {}  # short name / ip -> scanned node id
     for info in infos:
         node_id = f"sw:{info.ip}"
+        # An access point bridges too, so it's read like a switch; only its
+        # model tells (a Reyee one's name and description are just "Ruijie").
+        kind = "ap" if classify("", info.model or info.descr) == "ap" else "switch"
         topo.nodes[node_id] = Node(node_id, display_name(info.name) or info.ip, info.ip, info.model,
-                                   "switch", scanned=True)
+                                   kind, scanned=kind == "switch")
         scanned[info.ip] = node_id
         if info.name and short_name(info.name):
             scanned.setdefault(short_name(info.name), node_id)
+
+    by_mac: dict[str, list[Neighbor]] = {}  # switch -> what its MAC table places
+    for ip, spot in (placed or {}).items():
+        node = topo.nodes.get(f"sw:{ip}")
+        if node is None or f"sw:{spot.switch}" not in topo.nodes:
+            continue
+        if spot.heard_as:  # the neighbour of that name is this node
+            node.name = display_name(spot.heard_as)
+            scanned[short_name(spot.heard_as)] = node.id
+            continue
+        node.protocol = MAC_TABLE
+        port, uplink = (next((p.name for i in infos if i.ip == switch for p in i.ports + i.lags
+                              if p.if_index == if_index), "")
+                        for switch, if_index in ((spot.switch, spot.if_index), (ip, spot.uplink)))
+        by_mac.setdefault(spot.switch, []).append(
+            Neighbor(spot.if_index, port, "", uplink, ip, protocol=MAC_TABLE))
 
     # A read switch's ports by every name a neighbour may give one: LLDP
     # often sends the port's description ("to CORE Port Twe 1/0/1") rather
@@ -223,29 +288,38 @@ def build_topology(infos: list[SwitchInfo],
                 names.setdefault(key, port)
         named[f"sw:{info.ip}"] = {k: v for k, v in names.items() if k not in clashes}
 
+    shared = _shared_names(infos)
     edges: dict[tuple[str, str], Edge] = {}
     for info in infos:
         here = f"sw:{info.ip}"
         ports = {port.if_index: port for port in info.ports + info.lags}
-        for neighbor in info.neighbors:
-            name = short_name(neighbor.name)
+        for neighbor in info.neighbors + by_mac.get(info.ip, []):
+            named_so = "" if neighbor.name == NO_NAME else neighbor.name
+            name = short_name(named_so)
             other = scanned.get(neighbor.ip) or (scanned.get(name) if name else None)
             if other is None:
-                other = f"n:{name or neighbor.ip}"
+                if not (name or neighbor.ip or neighbor.platform):
+                    continue
+                # Without a name or address, one device per port heard on.
+                other = "n:" + (name or neighbor.ip
+                                or f"{info.ip}/{neighbor.if_index}/{neighbor.remote_port}")
+                chassis = neighbor.chassis if name in shared else ""
+                if chassis:
+                    other += f"@{chassis}"
                 node = topo.nodes.get(other)
                 if node is None:
                     node = topo.nodes[other] = Node(
-                        other, display_name(neighbor.name) or neighbor.ip or "?",
+                        other, display_name(named_so) or neighbor.ip or neighbor.remote_port or "?",
                         neighbor.ip, neighbor.platform,
-                        classify(neighbor.name, neighbor.platform),
-                        via_ip=info.ip, via_if_index=neighbor.if_index)
+                        classify(named_so, neighbor.platform),
+                        via_ip=info.ip, via_if_index=neighbor.if_index, chassis=chassis)
                 node.ip = node.ip or neighbor.ip
                 node.platform = node.platform or neighbor.platform
             if other == here:
                 continue  # its own ports looped together
             node = topo.nodes[other]
             node.protocol = ", ".join(p for p in ("LLDP", "CDP")
-                                      if p in node.protocol or p in neighbor.protocol)
+                                      if p in node.protocol or p in neighbor.protocol) or node.protocol
             port = ports.get(neighbor.if_index)
             local, remote = short_port(neighbor.port), short_port(neighbor.remote_port)
             far = named.get(other, {}).get(neighbor.remote_port.strip().lower())
@@ -264,6 +338,7 @@ def build_topology(infos: list[SwitchInfo],
                          if (here == key[0] and link.a_port == local)
                          or (here == key[1] and link.b_port == local)), None)
             if same is not None:
+                same.by_mac = same.by_mac and neighbor.protocol == MAC_TABLE
                 same.a_port = same.a_port or a_port
                 same.b_port = same.b_port or b_port
                 if _STATE_RANK.get(state, 0) > _STATE_RANK.get(same.state, 0):
@@ -278,7 +353,8 @@ def build_topology(infos: list[SwitchInfo],
             else:
                 edge.links.append(Link(a_port, b_port, state, lag,
                                        neighbor.if_index if here == key[0] else far_if,
-                                       neighbor.if_index if here == key[1] else far_if))
+                                       neighbor.if_index if here == key[1] else far_if,
+                                       neighbor.protocol == MAC_TABLE))
     topo.edges = list(edges.values())
     return topo
 
@@ -1491,7 +1567,8 @@ class TopologyView(QWidget):
             platform = " ".join(node.platform.split())
             lines.append(platform if len(platform) <= 60 else platform[:59] + "…")
         if node.protocol:
-            lines.append(f"Heard over {node.protocol.replace(', ', ' and ')}")
+            lines.append(f"Found in the {MAC_TABLE}" if node.protocol == MAC_TABLE else
+                         f"Heard over {node.protocol.replace(', ', ' and ')}")
         if node.scanned:
             lines.append("Double-click to open its Switch Panel")
         elif node.ip and node.kind in SWITCHES:
@@ -1731,7 +1808,7 @@ class TopologyView(QWidget):
                 color = QColor(color)
                 color.setAlphaF(0.5)
             pen = QPen(color, 1.2 if extra else min(1.6 + 0.8 * (len(edge.links) - 1), 4.0))
-            if edge.state in (NOT_CONNECTED, DISABLED):
+            if edge.by_mac or edge.state in (NOT_CONNECTED, DISABLED):
                 pen.setStyle(Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -1760,7 +1837,7 @@ class TopologyView(QWidget):
                 for edge, leaf, points in stubs:
                     color = self._edge_color(edge)
                     pen = QPen(color, min(1.6 + 0.8 * (len(edge.links) - 1), 4.0))
-                    if edge.state in (NOT_CONNECTED, DISABLED):
+                    if edge.by_mac or edge.state in (NOT_CONNECTED, DISABLED):
                         pen.setStyle(Qt.PenStyle.DashLine)
                     painter.setPen(pen)
                     painter.drawLine(points[0], points[1])
@@ -1827,7 +1904,7 @@ class TopologyView(QWidget):
             name = name_metrics.elidedText(node.name, Qt.TextElideMode.ElideRight, name_width)
             painter.drawText(QRectF(text_rect.left(), text_rect.top(), text_rect.width(), 20),
                              Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, name)
-            sub_text = node.ip or node.platform
+            sub_text = node.ip or node.chassis or node.platform
             if sub_text:
                 painter.setFont(ip_font)
                 painter.setPen(sub)

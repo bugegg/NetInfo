@@ -42,7 +42,7 @@ def _access():
     ("Ten-GigabitEthernet1/0/25", "XGE1/0/25"), ("Port-channel2", "Po2"), ("port1", "port1"),
     ("FastEthernet 0/1", "Fa0/1"), ("FiveGigabitEthernet1/0/1", "Fi1/0/1"),
     ("HundredGigE1/0/49", "Hu1/0/49"), ("FooBarEthernet 0/3", "Fo0/3"), ("eth0", "eth0"),
-    ("vmnic2", "vmnic2"),
+    ("vmnic2", "vmnic2"), ("GigabitEthernet1/1/5 Interface", "Gi1/1/5"),
 ])
 def test_short_port(name, short):
     assert tv.short_port(name) == short
@@ -73,6 +73,8 @@ def test_display_name(name, shown):
     ("1A3-2802E", "", "ap"),
     ("x", "cisco C9200L-48P-4G", "switch"),
     ("B1_N2_G48", "", ""),
+    ("Ruijie", "RG-RAP2200(E)", "ap"),
+    ("Ruijie", "RG-NBS3300-16MG4XS-HP", ""),
     ("thing", "", ""),
 ])
 def test_neighbor_kind(name, platform, kind):
@@ -326,14 +328,34 @@ class _FakeRead(QObject):
         return False
 
 
+class _SilentScan(QObject):
+    """Stands in for SwitchScanThread: nothing answers."""
+    found = pyqtSignal(list)
+    failed = pyqtSignal(str)
+    finished = pyqtSignal()
+
+    def __init__(self, addresses, communities):
+        super().__init__()
+
+    def start(self):
+        self.found.emit([])
+
+    def stop(self):
+        pass
+
+    def isRunning(self):
+        return False
+
+
 @pytest.fixture
 def topology_window(qapp, monkeypatch):
     from NetInfoView.ui import topology_window as tw
+    monkeypatch.setattr(tw, "SwitchScanThread", _SilentScan)
     monkeypatch.setattr(tw, "SwitchPanelThread", _FakeRead)
     _FakeRead.INFOS = {"10.0.0.1": _core(), "10.0.0.2": _access()}
     _FakeRead.started = []
     opened = []
-    w = tw.TopologyWindow("10.0.0.1", ["s3cret"], open_switch_panel=opened.append)
+    w = tw.TopologyWindow("10.0.0.1", ["s3cret"], open_switch_panel=lambda ip, *_: opened.append(ip))
     w.opened = opened
     yield w
     w.close()
@@ -444,6 +466,7 @@ def test_clicking_a_line_selects_it(qapp):
 
 
 def test_window_shows_a_links_ports(topology_window):
+    from NetInfoView.ui import topology_window as tw
     w = topology_window
     core = _FakeRead.INFOS["10.0.0.1"]
     port = core.ports[1]  # Gi1/0/2, to acc1
@@ -454,14 +477,15 @@ def test_window_shows_a_links_ports(topology_window):
     edge = next(e for e in w.view.topology.edges if {e.a, e.b} == {"sw:10.0.0.1", "sw:10.0.0.2"})
     w._link_clicked(edge)
     assert w.detail_title.text() == "core ↔ acc1"
-    text = w.detail.text()
-    for expected in ("Gi1/0/2", "Gi0/49", "Uplink acc1", "native 99", "1 Gbps", "Po2",
-                     "Members", "Uplink / trunk"):
+    assert w.link_card._rows[0].ports == [("Gi1/0/2", "Gi0/49")]
+    assert not w.detail.text() and not w.detail.isVisibleTo(w)  # the card says it all
+    text = str(tw._port_rows(port, w._colors) + tw._port_rows(core.lags[0], w._colors))
+    for expected in ("Uplink acc1", "native 99", "1 Gbps", "Po2", "Members", "Uplink / trunk"):
         assert expected in text, expected
     # A device not read: its port as it names it.
     fw = next(e for e in w.view.topology.edges if "n:fw1" in (e.a, e.b))
     w._link_clicked(fw)
-    assert "as the device names it" in w.detail.text() and "port1" in w.detail.text()
+    assert "port1" in w.link_card._rows[0].ports[0]
 
 
 def _mouse(view, kind, pos, buttons=None):
@@ -1261,3 +1285,233 @@ def test_a_switch_on_two_goes_under_the_open_one(qapp):
     assert frame_of("BOTH") == ids["A"]
     view.toggle(ids["A"])
     assert frame_of("BOTH") == ids["B"] and ids["A1"] not in view.rects
+
+
+def test_what_is_set_is_remembered(topology_window, monkeypatch):
+    from PyQt6.QtTest import QTest
+
+    from NetInfoView.settings import Settings
+    from NetInfoView.ui import topology_window as tw
+    saves = []
+    monkeypatch.setattr(Settings, "save", lambda self: saves.append(1))
+    settings = Settings()
+    w = tw.TopologyWindow("", ["public"], settings=settings)
+    typed = []
+    w.community_typed.connect(typed.append)
+    assert w.host.text() == "" and not w._remember_timer.isActive()
+    QTest.keyClicks(w.host, "10.0.0.0/24")
+    QTest.keyClicks(w.community.edit, "s3cret,")
+    w.follow.click()
+    w.extra_button.click()
+    w.max_switches.setCurrentIndex(0)
+    assert not saves and w._remember_timer.isActive()  # once it's quiet, or closed
+    w.close()
+    assert saves == [1] and typed == ["public, s3cret"]  # without Discover too
+    again = tw.TopologyWindow("", ["public"], settings=settings)
+    assert again.host.text() == "10.0.0.0/24" and again.max_switches.value() == 10
+    assert not again.follow.isChecked() and again.extra_button.isChecked()
+    assert again.group_button.isChecked()
+    again.close()
+    # From the grid: its hosts, which don't replace the ones remembered.
+    grid = tw.TopologyWindow("10.9.9.9", ["public"], settings=settings)
+    grid.follow.click()
+    grid.close()
+    assert grid.host.text() == "10.9.9.9" and settings.topology_hosts == "10.0.0.0/24"
+    assert settings.topology_follow
+
+
+def test_switch_panel_opens_with_the_community_that_worked(topology_window):
+    w, opened = topology_window, []
+    w._open_switch_panel = lambda *args: opened.append(args)
+    w.community.setText("public, s3cret")
+    _FakeRead.INFOS["10.0.0.2"].community = "s3cret"
+    w.start()
+    w._activated(w.view.topology.nodes["sw:10.0.0.2"])
+    assert opened == [("10.0.0.2", ["s3cret", "public"], ["10.0.0.1"])]
+
+
+def test_main_window_switch_panel_takes_the_topologys_communities(window, monkeypatch):  # noqa: F811
+    from NetInfoView.ui import switch_panel_window as spw
+    monkeypatch.setattr(spw.SwitchPanelWindow, "start", lambda self: None)
+    panel = window._switch_panel_for("10.0.0.2", ["s3cret", "public"], ["10.0.0.1"])
+    assert panel._arp_sources(["10.0.0.2"]) == ["10.0.0.1"]
+    assert panel.community.names == ["s3cret", "public"]
+    panel.close()
+
+
+def test_neighbours_without_a_name_arent_one_device():
+    core, access = _core(), _access()
+    before = len(tv.build_topology([core, access], neighbor_kind).nodes)
+    core.neighbors += [
+        Neighbor(4, "Gi1/0/4", "?", "E8:CF:83:9A:C9:82", "", "", "LLDP"),  # only a MAC
+        Neighbor(5, "Gi1/0/5", "?", "E8:CF:83:9A:C5:65", "192.168.107.200", "", "LLDP"),
+        Neighbor(6, "Gi1/0/6", "?", "AC:B4:80:3A:69:B9", "", "Yealink W70B", "LLDP")]
+    access.neighbors += [
+        Neighbor(7, "Gi0/7", "?", "E8:CF:83:9A:D2:4A", "", "", "LLDP"),
+        Neighbor(8, "Gi0/8", "?", "F0:4E:A4:42:56:D3", "", "Yealink W70B", "LLDP")]
+    topo = tv.build_topology([core, access], neighbor_kind)
+    assert len(topo.nodes) == before + 3 and "n:?" not in topo.nodes
+    assert topo.nodes["n:192.168.107.200"].name == "192.168.107.200"
+    phones = [n for n in topo.nodes.values() if n.platform == "Yealink W70B"]
+    assert {n.name for n in phones} == {"AC:B4:80:3A:69:B9", "F0:4E:A4:42:56:D3"}
+    assert all(len(topo.neighbors(n.id)) == 1 for n in phones)
+
+
+def test_the_core_is_remembered_for_the_switch_panel(topology_window):
+    from NetInfoView.settings import Settings
+    saved = []
+
+    class Saved(Settings):
+        def save(self):
+            saved.append(self.topology_core)
+    topology_window._settings = Saved()
+    topology_window.start()
+    assert saved == ["10.0.0.1"]
+
+
+def test_main_window_arp_sources(window):  # noqa: F811
+    s = window.settings
+    s.topology_core, s.snmp_arp_routers, s.snmp_arp_auto = "10.0.0.1", "10.0.9.1", True
+    assert window._arp_sources(["10.0.5.2"]) == [
+        "10.0.0.1", "10.0.9.1", "10.0.5.254", "10.0.5.1", "10.0.5.2"]
+
+
+def test_devices_of_one_name_are_told_apart():
+    """Four blade switches left with their default name, two links each."""
+    core = _core()
+    core.neighbors += [
+        Neighbor(20 + 2 * blade + n, f"Gi2/{20 + 2 * blade + n}", "6125G Blade Switch", f"Gi1/1/{5 + n}",
+                 "", "Comware HP 6125G Blade Switch", "LLDP", f"00:AA:BB:CC:DD:0{blade}")
+        for blade in range(4) for n in range(2)]
+    # A server: an ID from each card, but every port only once.
+    core.neighbors += [Neighbor(40 + n, f"Gi2/{40 + n}", "esx1", f"vmnic{n}", "", "VMware ESX", "LLDP",
+                                f"00:AA:BB:CC:EE:0{n}") for n in range(2)]
+    topo = tv.build_topology([core], neighbor_kind)
+    blades = [n for n in topo.nodes.values() if n.name == "6125G Blade Switch"]
+    assert len(blades) == 4 and {n.chassis for n in blades} == {f"00:AA:BB:CC:DD:0{b}" for b in range(4)}
+    for blade in blades:
+        (edge,) = [e for e in topo.edges if blade.id in (e.a, e.b)]
+        assert sorted(k.a_port if edge.a == blade.id else k.b_port for k in edge.links) == ["Gi1/1/5", "Gi1/1/6"]
+    assert len([n for n in topo.nodes.values() if n.name == "esx1"]) == 1
+
+
+def test_neighbor_rows_show_both_ports(topology_window):
+    w = topology_window
+    w.start()
+    w._clicked(w.view.topology.nodes["sw:10.0.0.2"])
+    row = next(r for r in w.neighbors._rows if r._name == "core")
+    assert row.ports == [("Gi0/49", "Gi1/0/2")] and row.height() == 28
+    assert row.own == "acc1" and row.toolTip() == "acc1 Gi0/49 ↔ Gi1/0/2 core"
+    w.neighbors.resize(250, w.neighbors.sizeHint().height())
+    w.neighbors.grab()  # draws
+
+
+def test_details_can_be_dragged_wider_in_a_small_window(topology_window, qapp):
+    w = topology_window
+    w.start()
+    w.resize(1245, 780)
+    w.show()
+    w._picked(next(n for n in w.view.topology.nodes.values() if n.id == "sw:10.0.0.1"))
+    qapp.processEvents()
+    assert w.side.width() >= 340  # not squeezed to its least by the toolbar
+    assert w.toolbar.wrapped
+    before = w.side.width()
+    w.splitter.moveSplitter(w.splitter.handle(2).x() - 60, 2)
+    qapp.processEvents()
+    assert w.side.width() >= before + 50
+    w.grab()  # draws
+    w.resize(1700, 780)
+    qapp.processEvents()
+    assert not w.toolbar.wrapped  # one row again when there's room
+
+
+def test_neighbors_come_in_sets(topology_window):
+    core = _FakeRead.INFOS["10.0.0.1"]
+    access = _FakeRead.INFOS["10.0.0.2"]
+    access.neighbors.append(Neighbor(50, "Gi0/50", "core", "Gi1/0/9", "10.0.0.1", "cisco WS-C2960X", "CDP"))
+    for n in (1, 3):
+        access.neighbors.append(Neighbor(n, f"Gi0/{n}", f"AP-{n}", "Gi0", "", "cisco AIR-AP2802I", "CDP"))
+    assert core.ip == "10.0.0.1"
+    w = topology_window
+    w.start()
+    node = w.view.topology.nodes["sw:10.0.0.2"]
+    sets = w._link_sets(node, w._links_of(node))
+    assert [[row[1] for row in rows] for _, rows in sets][0] == ["core", "core"]
+    assert "2 links" in sets[0][0]
+    assert ("Access points · 2", ["AP-1", "AP-3"]) in [(title, [r[1] for r in rows]) for title, rows in sets]
+    w._clicked(node)
+    # A title for each set, a frame for each neighbour in it.
+    cards = [part for part in w.neighbors._parts if part.objectName() == "neighbors"]
+    assert len(cards) == len({link[0] for link in w.neighbors.links}) == 4
+    assert len(w.neighbors._parts) == len(sets) + len(cards)
+    assert len(w.neighbors._rows) == 4  # each neighbour's name once, with all its ports
+    row = w.neighbors._rows[0]
+    assert row.ports == [("Gi0/49", "Gi1/0/2"), ("Gi0/50", "Gi1/0/9")]
+    assert row.toolTip().splitlines() == ["acc1 Gi0/49 ↔ Gi1/0/2 core", "acc1 Gi0/50 ↔ Gi1/0/9 core"]
+    w.resize(1245, 780)
+    w.show()
+    w.grab()  # draws
+
+
+def test_a_link_clicked_shows_its_ports_in_a_card(topology_window, qapp):
+    _FakeRead.INFOS["10.0.0.2"].neighbors.append(
+        Neighbor(50, "Gi0/50", "core", "Gi1/0/9", "10.0.0.1", "cisco WS-C2960X", "CDP"))
+    w = topology_window
+    w.start()
+    w.resize(1245, 780)
+    w.show()
+    edge = next(e for e in w.view.topology.edges if {e.a, e.b} == {"sw:10.0.0.1", "sw:10.0.0.2"})
+    w._link_clicked(edge)
+    (row,) = w.link_card._rows
+    assert w.link_card.isVisible() and not w.neighbors.isVisible()
+    assert (row.own, row._name) == ("core", "acc1")  # the upper one first, each name once
+    assert row.ports == [("Gi1/0/2", "Gi0/49"), ("Gi1/0/9", "Gi0/50")]
+    assert not w.detail.isVisible()
+    qapp.processEvents()
+    assert w.toolbar.wrapped
+    w.grab()  # draws
+    w._clicked(w.view.topology.nodes["sw:10.0.0.2"])
+    assert not w.link_card.isVisible() and w.neighbors.isVisible() and w.detail.isVisible()
+
+
+def test_devices_and_links_export_as_csv(topology_window, tmp_path, monkeypatch):
+    import csv
+
+    from NetInfoView.ui import topology_window as tw
+    core, access = (_FakeRead.INFOS[ip] for ip in ("10.0.0.1", "10.0.0.2"))
+    access.neighbors.append(Neighbor(50, "Gi0/50", "core", "Gi1/0/9", "10.0.0.1", "cisco WS-C2960X", "CDP"))
+    access.neighbors.append(Neighbor(3, "Gi0/3", "=กล้อง", "eth0", "", "", "LLDP"))
+    w = topology_window
+    assert not w.save_button.isEnabled()
+    w.start()
+    assert w.save_button.isEnabled()
+    assert [a.text() for a in w.save_button.menu().actions()] == [
+        "Diagram (PNG)…", "Devices (CSV)…", "Links and ports (CSV)…"]
+
+    def export(index, name):
+        # The suffix is added when it's left out.
+        monkeypatch.setattr(tw.QFileDialog, "getSaveFileName", lambda *a: (str(tmp_path / name), ""))
+        w.save_button.menu().actions()[index].trigger()
+        raw = (tmp_path / f"{name}.csv").read_bytes()
+        assert raw.startswith(b"\xef\xbb\xbf")  # Excel reads Thai right
+        return list(csv.DictReader(raw.decode("utf-8-sig").splitlines()))
+    devices = export(1, "devices")
+    assert len(devices) == len(w.view.topology.nodes) and "Exported" in w.status.text()
+    acc1 = next(d for d in devices if d["Name"] == "acc1")
+    assert (acc1["IP address"], acc1["Uplink to"], acc1["SNMP"]) == ("10.0.0.2", "core", "Read")
+    assert (acc1["Port"], acc1["Uplink port"]) == ("Gi0/49, Gi0/50", "Gi1/0/2, Gi1/0/9")
+    assert next(d for d in devices if d["Name"] == "core")["Type"] == "Core switch"
+    assert "'=กล้อง" in {d["Name"] for d in devices}  # not a formula
+    links = export(2, "links")
+    assert len(links) == sum(len(e.links) for e in w.view.topology.edges)  # one for each cable
+    between = [(k["Device"], k["Port"], k["Neighbor port"], k["Neighbor"]) for k in links
+               if k["Neighbor"] == "acc1"]
+    assert between == [("core", "Gi1/0/2", "Gi0/49", "acc1"), ("core", "Gi1/0/9", "Gi0/50", "acc1")]
+    monkeypatch.setattr(tw.QFileDialog, "getSaveFileName", lambda *a: (str(tmp_path / "no" / "x.csv"), ""))
+    w.save_button.menu().actions()[1].trigger()
+    assert "Couldn't save" in w.status.text()
+    monkeypatch.setattr(tw.QFileDialog, "getSaveFileName", lambda *a: ("", ""))
+    w.save_button.menu().actions()[2].trigger()  # cancelled: nothing
+    w.resize(1245, 780)
+    w.show()
+    w.grab()  # draws

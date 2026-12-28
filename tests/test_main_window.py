@@ -53,6 +53,8 @@ def window(qapp, tmp_path, monkeypatch):
         "NetInfoView.ping.device_info.snmp_arp.lookup_many",
         lambda ips, routers, community: {},
     )
+    # Nor of a core's ARP table, for the Switch Panel's IP addresses.
+    monkeypatch.setattr("NetInfoView.ping.snmp_arp.table", lambda router, community: {})
     win = MainWindow(Settings())
     yield win
     win._vendor_db.close()

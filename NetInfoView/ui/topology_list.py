@@ -1,5 +1,6 @@
 """The list beside the topology diagram: every device found, by kind, with
-a box to search it. What's picked in it is shown in the diagram."""
+a box to search it. What's picked in it is shown in the diagram. A whole IP
+or MAC address typed there can also be looked for on the switches' ports."""
 
 from __future__ import annotations
 
@@ -14,8 +15,10 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QSizePolicy,
     QStyle,
     QStyledItemDelegate,
+    QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -24,6 +27,7 @@ from PyQt6.QtWidgets import (
 from . import fonts, glyphs
 from .switch_panel_window import KINDS
 from .topology_view import KIND_COLORS, OTHER_COLOR, Node, Topology
+from ..ping.client_finder import parse_client
 
 NODE_ID = Qt.ItemDataRole.UserRole
 #: A heading's count; a device's address.
@@ -103,6 +107,8 @@ class DeviceList(QFrame):
 
     picked = pyqtSignal(object)
     activated = pyqtSignal(object)
+    #: (IP, MAC), one of them "": a client to find the switch port of.
+    find_client = pyqtSignal(str, str)
 
     def __init__(self, describe: Callable[[Node], str]) -> None:
         super().__init__()
@@ -119,12 +125,22 @@ class DeviceList(QFrame):
         self.count.setObjectName("muted")
         self.search = QLineEdit()
         self.search.setObjectName("search")
-        self.search.setPlaceholderText("Search name, IP or model")
+        self.search.setPlaceholderText("Search name, IP, MAC or model")
+        self.search.setToolTip("Type a client's whole IP or MAC address and press Enter\n"
+                               "to find the switch port it's on")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._filter)
-        self.search.returnPressed.connect(self._pick_first)
+        self.search.returnPressed.connect(self._entered)
         self._search_icon = QAction(self.search)
         self.search.addAction(self._search_icon, QLineEdit.ActionPosition.LeadingPosition)
+        self.find_button = QToolButton()
+        self.find_button.setObjectName("findButton")
+        self.find_button.setText("Find its switch port")
+        self.find_button.setToolTip("Look this address up in the MAC tables of the switches read")
+        self.find_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.find_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.find_button.clicked.connect(self._find_client)
+        self.find_button.hide()
         tree = self.tree = QTreeWidget()
         tree.setObjectName("deviceTree")
         tree.setHeaderHidden(True)
@@ -147,6 +163,7 @@ class DeviceList(QFrame):
         top.setSpacing(10)
         top.addLayout(head)
         top.addWidget(self.search)
+        top.addWidget(self.find_button)
         line = QFrame()
         line.setObjectName("divider")
         line.setFixedHeight(1)
@@ -206,13 +223,14 @@ class DeviceList(QFrame):
     def _filter(self) -> None:
         """Only what has every word typed in its name, address or model."""
         words = self.search.text().lower().split()
+        self.find_button.setVisible(bool(self._nodes) and parse_client(self.search.text()) is not None)
         found = 0
         for i in range(self.tree.topLevelItemCount()):
             top, shown = self.tree.topLevelItem(i), 0
             for j in range(top.childCount()):
                 item = top.child(j)
                 node = self._nodes[item.data(0, NODE_ID)]
-                text = f"{node.name} {node.ip} {node.platform}".lower()
+                text = f"{node.name} {node.ip} {node.chassis} {node.platform}".lower()
                 item.setHidden(not all(word in text for word in words))
                 shown += not item.isHidden()
             top.setData(0, ASIDE, str(shown))
@@ -222,8 +240,28 @@ class DeviceList(QFrame):
         total = len(self._nodes)
         self.count.setText(f"{found} of {total}" if words else str(total) if total else "")
 
+    def _find_client(self) -> None:
+        client = parse_client(self.search.text())
+        if client is not None and self._nodes:
+            self.find_client.emit(*client)
+
+    def _entered(self) -> None:
+        """Enter in the search box: the first one found; for a whole address
+        that isn't one of the devices', the client that has it."""
+        client = parse_client(self.search.text())
+        if client is None:
+            self._pick_first()
+            return
+        node = next((n for i, n in self._nodes.items() if client[0] and n.ip == client[0]
+                     and i in self._items), None)
+        if node is None:
+            self._find_client()
+        else:
+            self.select(node.id)
+            self.picked.emit(node)
+
     def _pick_first(self) -> None:
-        """Enter in the search box: the first one found."""
+        """The first one found."""
         for item in self._items.values():  # filled in the order listed
             if not item.isHidden():
                 self.select(item.data(0, NODE_ID))

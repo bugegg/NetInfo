@@ -70,6 +70,15 @@ class Settings:
     #: Switch Panel: the community each switch last answered to, one
     #: "<ip> <community>" per line, tried first the next time.
     switch_communities: str = ""
+    #: Topology: the seed switches, limit and switches as last set there.
+    topology_hosts: str = ""
+    topology_limit: int = 100
+    topology_follow: bool = True
+    topology_groups: bool = True
+    topology_extra_links: bool = False
+    #: The core switches of the last discovery, comma-separated: whose ARP
+    #: tables give the Switch Panel its IP addresses.
+    topology_core: str = ""
     #: The user name last used for SSH from the right-click menu.
     ssh_username: str = ""
     #: Speed Test's server: a server's URL ("" for Cloudflare), or a custom URL.
